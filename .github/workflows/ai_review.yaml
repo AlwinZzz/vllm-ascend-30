@@ -36,6 +36,9 @@ jobs:
         github.event.action != 'labeled' ||
         github.event.label.name == 'ai-review'
       }}
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: linux-amd64-cpu-2-hk
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
@@ -54,6 +57,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
+          AI_REVIEW_BASE_URL: ${{ vars.AI_REVIEW_BASE_URL }}
           AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_API_URL: ${{ github.api_server_url }}
           GITHUB_REPOSITORY: ${{ github.repository }}

@@ -28,6 +28,7 @@ from vllm.distributed.kv_events import BlockStored
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ChunkedTokenDatabase,
     KeyMetadata,
+    PoolKey,
     LayerBlockRange,
     LayerLoadTask,
     LayerBatchReqMeta,
@@ -81,7 +82,10 @@ class MaskedFakeTokenDatabase(FakeTokenDatabase):
         super().__init__(block_size)
         self.masks = masks
 
-    def store_mask(self, token_len, num_prompt_tokens=None):
+    def store_mask(self, token_len, num_prompt_tokens=None, *, include_live_checkpoint: bool = False):
+        self.last_include_live_checkpoint = include_live_checkpoint
+        if include_live_checkpoint and self.masks and self.masks[0] and not self.masks[0][-1]:
+            return ([*self.masks[0][:-1], True], *self.masks[1:])
         return self.masks
 
     def load_mask(self, block_hashes, token_len):
@@ -578,6 +582,67 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                     self.assertEqual(len(saved), 6)
                     self.assertEqual(len(set(saved)), 6)
 
+    def test_sub_tp_dcp_shards_mla_puts_across_identical_replicas(self):
+        hashes = [f"h{i}" for i in range(8)]
+
+        def run_puts(dcp_size: int, *, align_state: bool) -> list[str]:
+            saved: list[str] = []
+            expected_per_rank = 8 if align_state else dcp_size
+            for tp_rank in range(8):
+                dcp_rank = tp_rank % dcp_size
+                key_rank = tp_rank if align_state else 0
+                db = ChunkedTokenDatabase([KeyMetadata("m", key_rank, dcp_rank, 0)], [16], None)
+                db.set_group_buffers({0: [2000 if align_state else 1000]}, {0: [16]})
+                store = FakeStore([0] * 8)
+                thread = KVCacheStoreSendingThread(
+                    m_store=store,
+                    token_database=db,
+                    block_size=[16],
+                    tp_rank=tp_rank,
+                    tp_size=8,
+                    pcp_rank=0,
+                    pcp_size=1,
+                    dcp_size=dcp_size,
+                    put_step=8,
+                    kv_role="kv_producer",
+                    ready_event=threading.Event(),
+                    group_uses_align_state=[align_state],
+                )
+                req = ReqMeta(
+                    req_id="r1",
+                    token_len_chunk=128,
+                    block_ids_by_group=[list(range(1, 9))],
+                    block_hashes=hashes,
+                    kv_cache_group_ids=[0],
+                )
+                thread.add_stored_request("r1")
+                thread.request_queue.put(req)
+                thread._handle_request(req)
+                keys = [key for call in store.put_calls for key in call[0]]
+                self.assertEqual(len(keys), expected_per_rank)
+                saved.extend(keys)
+            return saved
+
+        for dcp_size in (2, 4):
+            with self.subTest(dcp_size=dcp_size):
+                saved_mla = run_puts(dcp_size, align_state=False)
+                expected_mla = {
+                    PoolKey(KeyMetadata("m", 0, dcp_rank, 0), h).to_string()
+                    for dcp_rank in range(dcp_size)
+                    for h in hashes
+                }
+                self.assertEqual(len(saved_mla), len(expected_mla))
+                self.assertEqual(set(saved_mla), expected_mla)
+
+                saved_align = run_puts(dcp_size, align_state=True)
+                expected_align = {
+                    PoolKey(KeyMetadata("m", tp_rank, tp_rank % dcp_size, 0), h).to_string()
+                    for tp_rank in range(8)
+                    for h in hashes
+                }
+                self.assertEqual(len(saved_align), len(expected_align))
+                self.assertEqual(set(saved_align), expected_align)
+
     def test_handle_request_save_decisions(self):
         cases = [
             ([1, 0, 1, 0], "kv_producer", True, 1, 2),
@@ -788,6 +853,68 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         keys, _, _ = store.put_calls[0]
         self.assertEqual([key.rsplit("@", 1)[1] for key in keys], ["h0", "h1"])
         self.assertEqual(db.masks[0], [True, True, False])
+
+    def test_bulk_capacity_failure_does_not_skip_later_cache_groups(self):
+        store = FakeStore()
+        store.requires_exists_before_put = False
+        store.put = MagicMock(side_effect=[False, True])
+        db = ChunkedTokenDatabase([KeyMetadata("m", 0, 0, 0)] * 2, [16, 16], None)
+        db.set_group_buffers({0: [1000], 1: [2000]}, {0: [16], 1: [16]})
+        thread = KVCacheStoreSendingThread(
+            m_store=store,
+            token_database=db,
+            block_size=[16, 16],
+            tp_rank=0,
+            dcp_size=8,
+            put_step=1,
+            kv_role="kv_producer",
+            ready_event=threading.Event(),
+            group_uses_align_state=[False, True],
+        )
+        request = ReqMeta(
+            req_id="long-prefill",
+            token_len_chunk=16,
+            block_ids_by_group=[[1], [1]],
+            block_hashes=["h0"],
+            kv_cache_group_ids=[0, 1],
+        )
+
+        thread._handle_stored_request(request)
+
+        assert store.put.call_count == 2
+        assert "@group:1@" in store.put.call_args.args[0][0]
+
+    def test_bulk_saves_live_intermediate_aligned_state(self):
+        block = 13312
+        db = MaskedFakeTokenDatabase(block_size=block, masks=([False, False],))
+        store = FakeStore([0, 0])
+        thread = KVCacheStoreSendingThread(
+            m_store=store,
+            token_database=db,
+            block_size=[block],
+            tp_rank=0,
+            dcp_size=8,
+            put_step=1,
+            kv_role="kv_producer",
+            ready_event=threading.Event(),
+            group_uses_align_state=[True],
+        )
+        req = ReqMeta(
+            req_id="long",
+            token_len_chunk=2 * block,
+            num_prompt_tokens=131046,
+            block_ids_by_group=[[0, 7]],
+            block_hashes=["h0", "h1"],
+            skip_null_blocks_by_group=[True],
+        )
+        thread._handle_stored_request(req)
+        assert len(store.put_calls) == 1
+        assert [key.rsplit("@", 1)[1] for key in store.put_calls[0][0]] == ["h1"]
+        assert db.masks == ([False, False],)
+        store.put_calls.clear()
+        req.target_token_len += 1
+        thread._handle_stored_request(req)
+        assert not store.put_calls
 
     def test_handle_request_skips_compressed_hit_in_raw_token_domain(self):
         t, store = self._make_thread([0, 0], block_size=64)
@@ -1103,6 +1230,37 @@ class TestKVTransferTpMismatchDispatch(unittest.TestCase):
         # (block_hashes, block_ids, token_len, mask_num)
         self.assertEqual(args[2], 16)  # token_len
         self.assertEqual(args[3], 0)  # mask_num
+
+    def test_record_store_load_errors_logs_and_gates_invalid_blocks(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import record_store_load_errors
+
+        req_meta = MagicMock(req_id="r1", block_ids_by_group=[[10, 11], [20, 21]], can_save=True)
+        invalid: set[int] = set()
+        lock = threading.Lock()
+        with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger") as mock_log:
+            record_store_load_errors(
+                req_meta,
+                [10, 11],
+                [0, -1],
+                invalid_block_ids=invalid,
+                invalid_block_ids_lock=lock,
+                report_hybrid_load_errors=False,
+            )
+            self.assertEqual(invalid, set())
+            self.assertTrue(req_meta.can_save)
+            self.assertTrue(any("Skip invalid-block fallback" in str(c) for c in mock_log.error.call_args_list))
+
+            record_store_load_errors(
+                req_meta,
+                [10, 11],
+                [0, -1],
+                invalid_block_ids=invalid,
+                invalid_block_ids_lock=lock,
+                report_hybrid_load_errors=True,
+                disable_save_on_hybrid_error=True,
+            )
+            self.assertEqual(invalid, {11})
+            self.assertFalse(req_meta.can_save)
 
     def test_recving_tp_mismatch_terminal_paths(self):
         worker = MagicMock()

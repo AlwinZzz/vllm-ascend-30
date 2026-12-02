@@ -1170,8 +1170,18 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     if kv_transfer_config is None:
         return
     if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
-        if getattr(vllm_config.model_config, "is_hybrid", False):
+        if not getattr(vllm_config.model_config, "is_hybrid", False):
+            return
+        from vllm_ascend.ascend_config import is_kimi_c8_config
+        from vllm_ascend.core.kv_cache_interface import find_kv_connector_config, supports_c8_pd_connector
+
+        if not is_kimi_c8_config(vllm_config):
             raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+        store = find_kv_connector_config(kv_transfer_config, "AscendStoreConnector")
+        if not supports_c8_pd_connector(vllm_config) or store is None:
+            raise AssertionError("C8 hybrid recompute requires producer-side Mooncake Store.")
+        if not (store.get("kv_connector_extra_config") or {}).get("load_async", False):
+            raise AssertionError("C8 hybrid recompute requires load_async=true on the Store connector.")
 
 
 def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

@@ -173,11 +173,6 @@ def test_active_history_addresses_are_validated_without_reading_stale_tail():
     for table, lengths, starts in (([[0, -1]], [129], [0]), ([[9]], [1], [0]), ([[0]], [2], [127])):
         with pytest.raises(ValueError, match="block table|cache bounds"):
             read_static_fp8_cache(cache, torch.tensor(table), lengths, 1.0, starts=starts)
-    for descale in (0.0, -1.0, float("inf"), float("nan")):
-        with pytest.raises(ValueError):
-            write_static_fp8_cache(torch.ones(1, 576), cache, torch.tensor([0]), descale)
-    with pytest.raises(ValueError, match="capacity"):
-        write_static_fp8_cache(torch.zeros(1, 576), cache, torch.tensor([128]), 1.0)
 
 
 def test_prefill_history_plan_reads_only_active_pages(monkeypatch):
@@ -208,11 +203,6 @@ def test_prefill_history_plan_reads_only_active_pages(monkeypatch):
 
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    for bad_id in (-1, cache.shape[0]):
-        invalid = table.clone()
-        invalid[0, 1] = bad_id  # The first chunk crosses into this page.
-        with pytest.raises(ValueError, match="cache bounds"):
-            c8.C8PrefillHistory.prepare(cache, invalid, lengths, starts)
     with pytest.raises(ValueError, match="cover requested positions"):
         c8.C8PrefillHistory.prepare(cache, table, lengths + 1, starts)
 

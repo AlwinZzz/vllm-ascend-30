@@ -603,3 +603,134 @@ def test_native_dcp_workspace_uses_draft_reader_geometry(c8, draft, block, expec
     nope, rope, indices = impl._allocate_dcp_current_kv_buffers(8, torch.device("cpu"))
     assert nope.shape[1] == rope.shape[1] == expected
     assert indices.tolist() == list(range(8))
+
+
+def test_reorg_kvcache_packed_single_span_zero_copy_and_multi_span_equivalence():
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl, DCPChunkedContextMetadata
+
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.kv_lora_rank = 4
+    impl.qk_rope_head_dim = 2
+
+    # Case 1: Single contiguous span across DCP=2 full chunk -> 0 torch.cat calls, zero-copy view!
+    packed_local = torch.arange(6 * 6, dtype=torch.float32).reshape(6, 1, 6)
+    gathered = torch.arange(12 * 6, dtype=torch.float32).reshape(12, 1, 6)
+    impl._dcp_all_gather = Mock(return_value=gathered)
+    meta_full = DCPChunkedContextMetadata(
+        cu_seq_lens=torch.tensor([0, 12]),
+        starts=torch.tensor([[0]]),
+        seq_tot=[6],
+        max_seq_lens=[12],
+        workspace=torch.empty(0),
+        chunk_seq_lens=torch.tensor([[12]]),
+        chunk_seq_lens_npu=torch.tensor([[12]]),
+        chunk_actual_seq_lengths_kv_list=[[12]],
+        padded_local_chunk_seq_lens=[[6]],
+        local_context_lens_allranks=[[6, 6]],
+        cu_seq_lens_lst=[[0, 12]],
+        chunk_size=6,
+        kv_rank_offsets=[[0, 6]],
+    )
+    with patch("vllm_ascend.attention.context_parallel.mla_cp.torch.cat", wraps=torch.cat) as cat_spy:
+        out_packed = impl._reorg_packed_kvcache(
+            packed_local,
+            chunked_context=meta_full,
+            chunk_idx=0,
+            toks=6,
+        )
+    assert cat_spy.call_count == 0
+    impl._dcp_all_gather.assert_called_once()
+    assert impl._dcp_all_gather.call_args.args[0].data_ptr() == packed_local.data_ptr()
+    assert out_packed.data_ptr() == gathered.data_ptr()
+    torch.testing.assert_close(out_packed, gathered)
+
+    # Case 2: Padded tail chunk (rank 0 has 6, rank 1 has 4 out of 6) -> 1 cat instead of 3, exact match!
+    meta_tail = DCPChunkedContextMetadata(
+        cu_seq_lens=torch.tensor([0, 5, 10]),
+        starts=torch.tensor([[0, 0]]),
+        seq_tot=[6],
+        max_seq_lens=[5],
+        workspace=torch.empty(0),
+        chunk_seq_lens=torch.tensor([[5, 5]]),
+        chunk_seq_lens_npu=torch.tensor([[5, 5]]),
+        chunk_actual_seq_lengths_kv_list=[[5, 10]],
+        padded_local_chunk_seq_lens=[[3, 3]],
+        local_context_lens_allranks=[[3, 2], [2, 3]],
+        cu_seq_lens_lst=[[0, 5, 10]],
+        chunk_size=3,
+        kv_rank_offsets=[[0, 6]],
+    )
+    impl._dcp_all_gather = Mock(return_value=gathered)
+    with patch("vllm_ascend.attention.context_parallel.mla_cp.torch.cat", wraps=torch.cat) as cat_spy2:
+        tail_packed = impl._reorg_packed_kvcache(
+            packed_local,
+            chunked_context=meta_tail,
+            chunk_idx=0,
+            toks=6,
+        )
+    assert cat_spy2.call_count == 1
+    expected_rows = torch.cat([gathered[0:3], gathered[6:8], gathered[3:5], gathered[9:12]], dim=0)
+    torch.testing.assert_close(tail_packed, expected_rows)
+
+
+def test_c8_uint8_gather_reorg_before_dequant_is_bit_exact():
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl, DCPChunkedContextMetadata
+    from vllm_ascend.attention.kimi_c8_static import (
+        C8PrefillHistory,
+        _dequantize_static_fp8,
+        pa_nz_cache_view,
+        write_static_fp8_cache,
+    )
+
+    torch.manual_seed(23)
+    num_blocks, block_size = 4, 128
+    scale = torch.tensor([0.1372941], dtype=torch.float32)
+    caches = []
+    for _ in range(2):
+        backing = torch.zeros(num_blocks * block_size * 576, dtype=torch.uint8)
+        cache = pa_nz_cache_view(backing, num_blocks, block_size)
+        write_static_fp8_cache(
+            torch.randn(num_blocks * block_size, 576, dtype=torch.bfloat16),
+            cache,
+            torch.arange(num_blocks * block_size, dtype=torch.int64),
+            scale,
+        )
+        caches.append(cache)
+
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    chunked = DCPChunkedContextMetadata(
+        cu_seq_lens=torch.tensor([0, 256]),
+        starts=torch.tensor([[0], [256]], dtype=torch.int32),
+        seq_tot=[256, 208],
+        max_seq_lens=[256, 208],
+        workspace=torch.empty(0),
+        chunk_seq_lens=torch.tensor([[256], [208]], dtype=torch.int32),
+        chunk_seq_lens_npu=torch.tensor([[256], [208]], dtype=torch.int32),
+        chunk_actual_seq_lengths_kv_list=[[256], [208]],
+        padded_local_chunk_seq_lens=[[128], [128]],
+        local_context_lens_allranks=[[256, 208]],
+        cu_seq_lens_lst=[[0, 256], [0, 208]],
+        chunk_size=128,
+        kv_rank_offsets=[[0, 128], [0, 128]],
+    )
+    h0 = C8PrefillHistory.prepare(caches[0], table, torch.tensor([[128], [128]]), torch.tensor([[0], [128]]))
+    h1 = C8PrefillHistory.prepare(caches[1], table, torch.tensor([[128], [128]]), torch.tensor([[0], [128]]))
+
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.dcp_size = 2
+    impl.cp_kv_cache_interleave_size = 128
+    impl.kv_lora_rank = 512
+    impl.qk_rope_head_dim = 64
+
+    for chunk_idx in range(2):
+        raw0, raw1 = h0.read_raw(caches[0], chunk_idx), h1.read_raw(caches[1], chunk_idx)
+        impl._dcp_all_gather = Mock(return_value=torch.cat([raw0, raw1], dim=0))
+        reorg_u8 = impl._reorg_packed_kvcache(raw0, chunked_context=chunked, chunk_idx=chunk_idx, toks=128)
+        assert reorg_u8.dtype == torch.uint8
+        actual = _dequantize_static_fp8(reorg_u8, scale, torch.bfloat16)
+
+        bf16_0 = _dequantize_static_fp8(raw0, scale, torch.bfloat16)
+        bf16_1 = _dequantize_static_fp8(raw1, scale, torch.bfloat16)
+        impl._dcp_all_gather = Mock(return_value=torch.cat([bf16_0, bf16_1], dim=0))
+        expected = impl._reorg_packed_kvcache(bf16_0, chunked_context=chunked, chunk_idx=chunk_idx, toks=128)
+        assert torch.equal(actual, expected)

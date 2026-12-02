@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     KVCacheSpec,
+    MambaSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -256,6 +257,22 @@ class AscendStoreCoordinator:
                 num_prompt_tokens=num_prompt_tokens,
                 reachable_boundaries=reachable_boundaries,
             )
+            if (
+                isinstance(spec, MambaSpec)
+                and getattr(spec, "mamba_cache_mode", None) == "align"
+                and self.group_effective_block_sizes[group_id] < self.lcm_block_size
+                and self.lcm_block_size % self.group_effective_block_sizes[group_id] == 0
+            ):
+                # An aligned recurrent state is reusable only at the common
+                # hybrid boundary. Keep one KDA slot per LCM-sized block even
+                # when the manager has no sparse-retention mask.
+                ratio = self.lcm_block_size // self.group_effective_block_sizes[group_id]
+                boundary_mask = [(index + 1) % ratio == 0 for index in range(num_chunks)]
+                mask = (
+                    boundary_mask
+                    if mask is None
+                    else [value and boundary for value, boundary in zip(mask, boundary_mask, strict=True)]
+                )
             masks.append((num_chunks, mask))
         return masks
 
@@ -263,9 +280,27 @@ class AscendStoreCoordinator:
         self,
         aligned_token_len: int,
         num_prompt_tokens: int | None = None,
+        *,
+        include_live_checkpoint: bool = False,
     ) -> tuple[list[bool], ...]:
         masks = self._cached_reachable_masks(aligned_token_len, self.retention_interval, num_prompt_tokens)
-        return tuple([True] * num_chunks if mask is None else mask.copy() for num_chunks, mask in masks)
+        result = tuple([True] * num_chunks if mask is None else mask.copy() for num_chunks, mask in masks)
+        if not include_live_checkpoint or num_prompt_tokens is None or aligned_token_len >= num_prompt_tokens:
+            return result
+        # Persist an intermediate aligned-state checkpoint only when lookup_mask can probe it.
+        lookup_masks = self._cached_reachable_masks(aligned_token_len, self.retention_interval, None)
+        for group_id, (spec, group_mask) in enumerate(zip(self.group_effective_specs, result, strict=True)):
+            if (
+                isinstance(spec, MambaSpec)
+                and getattr(spec, "mamba_cache_mode", None) == "align"
+                and group_mask
+                and not group_mask[-1]
+                and aligned_token_len == len(group_mask) * self.group_effective_block_sizes[group_id]
+            ):
+                _, lmask = lookup_masks[group_id]
+                if lmask is None or (len(lmask) == len(group_mask) and lmask[-1]):
+                    group_mask[-1] = True
+        return result
 
     def lookup_mask(
         self,

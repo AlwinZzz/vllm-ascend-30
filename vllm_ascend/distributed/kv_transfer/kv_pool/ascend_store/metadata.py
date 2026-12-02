@@ -12,9 +12,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
-from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, UniformTypeKVCacheSpecs
 
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable, resolve_dcp_cache_block_sizes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionComputeStartGate
 
 
@@ -131,6 +131,32 @@ class KeyMetadata:
     cache_role: str = "kv"
     """ Family name for compress-aware hybrid cache layouts """
     cache_family: str = "default"
+    """ Deployment namespace that isolates incompatible cache formats. """
+    namespace: str = "default"
+
+    def format_prefix(
+        self,
+        *,
+        include_pp_rank: bool = True,
+        kv_cache_group_id: int | None = None,
+        cache_role: str | None = None,
+        cache_family: str | None = None,
+    ) -> str:
+        namespace = f"@namespace:{self.namespace}" if self.namespace != "default" else ""
+        pp_part = f"@pp_rank:{self.pp_rank}" if include_pp_rank else ""
+        group_id = self.kv_cache_group_id if kv_cache_group_id is None else kv_cache_group_id
+        role = self.cache_role if cache_role is None else cache_role
+        family = self.cache_family if cache_family is None else cache_family
+        return (
+            f"{self.model_name}"
+            f"{namespace}"
+            f"@dcp:{self.dcp_rank}"
+            f"@head_or_tp_rank:{self.head_or_tp_rank}"
+            f"{pp_part}"
+            f"@group:{group_id}"
+            f"@cache_role:{role}"
+            f"@cache_family:{family}"
+        )
 
 
 @dataclass(order=True)
@@ -148,21 +174,13 @@ class PoolKey:
                 self.key_metadata.kv_cache_group_id,
                 self.key_metadata.cache_role,
                 self.key_metadata.cache_family,
+                self.key_metadata.namespace,
                 self.chunk_hash,
             )
         )
 
     def to_string(self):
-        return (
-            f"{self.key_metadata.model_name}"
-            f"@dcp:{self.key_metadata.dcp_rank}"
-            f"@head_or_tp_rank:{self.key_metadata.head_or_tp_rank}"
-            f"@pp_rank:{self.key_metadata.pp_rank}"
-            f"@group:{self.key_metadata.kv_cache_group_id}"
-            f"@cache_role:{self.key_metadata.cache_role}"
-            f"@cache_family:{self.key_metadata.cache_family}"
-            f"@{self.chunk_hash}"
-        )
+        return f"{self.key_metadata.format_prefix(include_pp_rank=True)}@{self.chunk_hash}"
 
     def split_layers(self, num_layers: int, layer_offset: int = 0) -> list[LayerPoolKey]:
         """Split the key into multiple keys for each layer"""
@@ -193,22 +211,51 @@ class LayerPoolKey(PoolKey):
                 self.key_metadata.kv_cache_group_id,
                 self.key_metadata.cache_role,
                 self.key_metadata.cache_family,
+                self.key_metadata.namespace,
                 self.chunk_hash,
                 self.layer_id,
             )
         )
 
     def to_string(self):
-        return (
-            f"{self.key_metadata.model_name}"
-            f"@dcp:{self.key_metadata.dcp_rank}"
-            f"@head_or_tp_rank:{self.key_metadata.head_or_tp_rank}"
-            f"@group:{self.key_metadata.kv_cache_group_id}"
-            f"@cache_role:{self.key_metadata.cache_role}"
-            f"@cache_family:{self.key_metadata.cache_family}"
-            f"@layer_id:{self.layer_id}"
-            f"@{self.chunk_hash}"
-        )
+        return f"{self.key_metadata.format_prefix(include_pp_rank=False)}@layer_id:{self.layer_id}@{self.chunk_hash}"
+
+
+def _get_cache_salt(extra_config: Mapping[str, Any] | None) -> str:
+    if not extra_config:
+        return "default"
+    cache_salt = extra_config.get("cache_salt")
+    return str(cache_salt).strip() if cache_salt is not None and str(cache_salt).strip() else "default"
+
+
+def infer_cache_namespace(kv_cache_groups, extra_config: Mapping[str, Any] | None = None, *, dcp_size: int = 1) -> str:
+    """Build a stable namespace for a deployed KV format and cache salt."""
+    is_c8 = False
+    for group in kv_cache_groups or ():
+        spec = getattr(group, "kv_cache_spec", None)
+        specs = getattr(spec, "kv_cache_specs", None)
+        values = specs.values() if specs is not None else (spec,)
+        is_c8 = is_c8 or any(getattr(item, "static_fp8_pa_nz", False) for item in values if item is not None)
+    if not is_c8:
+        return "default"
+    format_name = f"c8-pa-nz-v2-dcp{dcp_size}" if dcp_size > 1 else "c8-pa-nz-v1"
+    return f"{format_name}:{_get_cache_salt(extra_config)}"
+
+
+def infer_store_hash_block_size(vllm_config, cacheable_block_sizes: Sequence[int], dcp_size: int) -> int:
+    cache_config = vllm_config.cache_config
+    prefix_match_unit = cache_config.prefix_match_unit
+    if (
+        dcp_size > 1
+        and cache_config.enable_prefix_caching
+        and len(cacheable_block_sizes) > 1
+        and not isinstance(prefix_match_unit, int)
+    ):
+        # Request.block_hashes use the engine's hash unit. DCP scales the
+        # logical cache block but does not scale each hash in a hybrid plan.
+        return resolve_dcp_cache_block_sizes(cacheable_block_sizes, dcp_size, True)[1]
+    hash_block_size = prefix_match_unit if isinstance(prefix_match_unit, int) else min(cacheable_block_sizes)
+    return hash_block_size * dcp_size
 
 
 def infer_cache_family_from_ratio(compress_ratio: int | None) -> str:
@@ -306,6 +353,20 @@ def infer_group_block_sizes(
     return block_sizes
 
 
+def infer_store_group_block_sizes(vllm_config, kv_cache_groups, dcp_size: int) -> list[int]:
+    sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
+    logical_sizes = [size * dcp_size for size in sizes]
+    if dcp_size > 1 and vllm_config.cache_config.enable_prefix_caching:
+        # The hybrid allocator replicates Mamba token positions across DCP ranks.
+        for i, group in enumerate(kv_cache_groups or ()):
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = next(iter(spec.kv_cache_specs.values()))
+            if isinstance(spec, MambaSpec):
+                logical_sizes[i] = sizes[i]
+    return logical_sizes
+
+
 def infer_cacheable_group_ids(kv_cache_groups: Sequence[Any] | None) -> list[int]:
     if not kv_cache_groups:
         return [0]
@@ -376,13 +437,13 @@ class ChunkedTokenDatabase:
         if prefix is None:
             group_metadata = self.metadata[kv_cache_group_id]
             prefix = (
-                f"{group_metadata.model_name}"
-                f"@dcp:{group_metadata.dcp_rank}"
-                f"@head_or_tp_rank:{group_metadata.head_or_tp_rank}"
-                f"@pp_rank:{group_metadata.pp_rank}"
-                f"@group:{kv_cache_group_id}"
-                f"@cache_role:{cache_role}"
-                f"@cache_family:{cache_family}@"
+                group_metadata.format_prefix(
+                    include_pp_rank=True,
+                    kv_cache_group_id=kv_cache_group_id,
+                    cache_role=cache_role,
+                    cache_family=cache_family,
+                )
+                + "@"
             )
             self._key_prefix_cache[cache_key] = prefix
         return prefix
@@ -391,10 +452,16 @@ class ChunkedTokenDatabase:
         self,
         aligned_token_len: int,
         num_prompt_tokens: int | None = None,
+        *,
+        include_live_checkpoint: bool = False,
     ) -> tuple[list[bool], ...] | None:
         if self.cache_coordinator is None:
             return None
-        return self.cache_coordinator.store_mask(aligned_token_len, num_prompt_tokens)
+        return self.cache_coordinator.store_mask(
+            aligned_token_len,
+            num_prompt_tokens,
+            include_live_checkpoint=include_live_checkpoint,
+        )
 
     def load_mask(
         self,
@@ -438,6 +505,7 @@ class ChunkedTokenDatabase:
                 kv_cache_group_id=kv_cache_group_id,
                 cache_role=cache_role,
                 cache_family=cache_family,
+                namespace=group_metadata.namespace,
             ),
             chunk_hash,
         )

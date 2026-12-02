@@ -13,6 +13,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm_ascend.attention import kimi_c8_decode as projections
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.context_parallel import common_cp, mla_cp
 from vllm_ascend.attention.kimi_c8_graph import C8MetadataEvents
 from vllm_ascend.attention.kimi_c8_static import pa_nz_cache_view, write_static_fp8_cache
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl, AscendMLAMetadataBuilder
@@ -322,7 +323,7 @@ def builder(monkeypatch):
 
     monkeypatch.setattr(mla_v1.MLACommonMetadataBuilder, "__init__", parent)
     monkeypatch.setattr(mla_v1, "enable_dcp", lambda: False)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: Ns())
+    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: Ns(enable_multi_streams=False))
     spec = AscendMLAAttentionSpec(
         block_size=1664, num_kv_heads=1, head_size=576, dtype=torch.float8_e4m3fn, static_fp8_pa_nz=True
     )
@@ -341,6 +342,53 @@ def test_draft_flashmla_metadata_uses_128_reader_page(builder, monkeypatch):
     assert result.flashmla_state is factory.return_value
     assert factory.call_args.kwargs["cache_block_size"] == 128
     assert config.cache_config.block_size == 1664
+
+
+@pytest.mark.parametrize(
+    ("dcp_size", "history_lengths", "query_len", "expected_max_chunk"),
+    [
+        (8, [1024 * 1024 - 2048], 2048, None),
+        (8, [500000, 500123], 2048, None),
+        (2, [349440], 13312, 26624),
+    ],
+)
+def test_c8_dcp_prefill_bounds_aggregate_projected_history(
+    builder, monkeypatch, dcp_size, history_lengths, query_len, expected_max_chunk
+):
+    config = builder.vllm_config
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.cp_kv_cache_interleave_size = 1664
+    impl = config.compilation_config.static_forward_context["mla"].impl
+    impl.head_padding, impl.num_heads = 4, 12
+    impl.qk_nope_head_dim, impl.qk_rope_head_dim, impl.v_head_dim = 128, 64, 128
+    group = Ns(world_size=dcp_size, rank_in_group=0, ranks=list(range(dcp_size)))
+    monkeypatch.setattr(mla_cp, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(common_cp, "get_dcp_group", lambda: group)
+
+    zeros = torch.zeros
+
+    def cpu_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", cpu_zeros)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda tensor: tensor)
+    dcp = mla_cp.AscendMlaDCPMetadataBuilder(builder.kv_cache_spec, ["mla"], config, torch.device("cpu"))
+    dcp.chunked_prefill_enabled = True
+    dcp.chunked_prefill_workspace_size = 64 * 1664 * dcp_size
+    dcp.chunked_prefill_workspace = torch.empty(0)
+    dcp.num_prefills = len(history_lengths)
+    dcp.query_lens = torch.full((len(history_lengths),), query_len, dtype=torch.int32)
+    dcp.seq_lens = torch.tensor(history_lengths, dtype=torch.int32) + dcp.query_lens
+    metadata = dcp.build_chunked_metadata(0, Ns(num_reqs=len(history_lengths)))
+
+    bytes_per_row = 12 * ((128 + 128) + (128 + 64) + 128) * 2
+    assert metadata.chunk_seq_lens.sum(dim=0).tolist() == history_lengths
+    assert int(metadata.chunk_seq_lens.sum(dim=1).max()) * bytes_per_row <= mla_v1.C8_HISTORY_WORKSPACE_BUDGET_BYTES
+    assert dcp.max_context_chunk == metadata.chunk_size * dcp_size
+    assert dcp.max_context_chunk % (1664 * dcp_size) == 0
+    if expected_max_chunk is not None:
+        assert dcp.max_context_chunk == expected_max_chunk
 
 
 @pytest.mark.parametrize("query_lens", [[1, 1], [512] * 32, [16384]])
@@ -439,8 +487,8 @@ def test_real_forward_preserves_write_wait_gate_and_save_order(monkeypatch, deco
     monkeypatch.setattr(projections, "project_and_write_kimi_c8", lambda *a, **kw: events.append("write") or projection)
     decoded = torch.full((decode_tokens, 3), 3.0, dtype=decode_dtype)
     impl._run_kimi_c8_decode = lambda *a, **kw: (events.append("decode") or decoded, None)
-    impl.mla_preprocess_prefill = lambda *a, **kw: events.append("prepare") or Ns(
-        **dict.fromkeys(("q_nope", "q_pe", "k_nope", "k_pe", "value"), torch.ones(1))
+    impl.mla_preprocess_prefill = lambda *a, **kw: (
+        events.append("prepare") or Ns(**dict.fromkeys(("q_nope", "q_pe", "k_nope", "k_pe", "value"), torch.ones(1)))
     )
     impl._forward_prefill = lambda *a, **kw: events.append("prefill") or torch.full((3 - decode_tokens, 3), 5.0)
     impl.g_proj = lambda value: (events.append("gate") or torch.zeros_like(value), None)

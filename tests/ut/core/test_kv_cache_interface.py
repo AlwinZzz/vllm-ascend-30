@@ -19,6 +19,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     get_storage_block_size,
     register_ascend_kv_cache_specs,
+    supports_c8_pd_connector,
     supports_component_major_mla_pd,
 )
 
@@ -134,3 +135,70 @@ def test_component_major_mla_pd_gate():
         )
     )
     assert not supports_component_major_mla_pd(config)
+
+
+@pytest.mark.parametrize(
+    ("is_producer", "kv_role", "connectors", "expected"),
+    [
+        (
+            True,
+            "kv_producer",
+            [{"kv_connector": "MooncakeConnectorV2"}, {"kv_connector": "AscendStoreConnector"}],
+            True,
+        ),
+        (True, "kv_both", [{"kv_connector": "MooncakeConnectorV2"}, {"kv_connector": "AscendStoreConnector"}], False),
+        (
+            True,
+            "kv_producer",
+            [
+                {"kv_connector": "MooncakeConnectorV2"},
+                {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"backend": None}},
+            ],
+            False,
+        ),
+        (
+            False,
+            "kv_consumer",
+            [
+                {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"consumer_is_to_load": True}},
+                {"kv_connector": "MooncakeConnectorV2"},
+            ],
+            False,
+        ),
+        (
+            False,
+            "kv_consumer",
+            [
+                {"kv_connector": "MooncakeConnectorV2"},
+                {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"consumer_is_to_load": True}},
+            ],
+            False,
+        ),
+        (
+            False,
+            "kv_consumer",
+            [{"kv_connector": "AscendStoreConnector"}, {"kv_connector": "MooncakeConnectorV2"}],
+            False,
+        ),
+        (False, "kv_consumer", [{"kv_connector": "MooncakeConnectorV2"}], True),
+        (
+            False,
+            "kv_consumer",
+            [{"kv_connector": "MooncakeConnectorV2"}, {"kv_connector": "PreemptOffloadConnector"}],
+            True,
+        ),
+    ],
+)
+def test_c8_multiconnector_admission_matrix(is_producer, kv_role, connectors, expected):
+    config = SimpleNamespace(
+        additional_config={"mla_cache_mode": "C8"},
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_module_path=None,
+            kv_role=kv_role,
+            is_kv_producer=is_producer,
+            kv_connector_extra_config={"connectors": connectors},
+        ),
+    )
+    assert supports_c8_pd_connector(config) is expected
+    assert supports_component_major_mla_pd(config) is expected

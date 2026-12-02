@@ -3,49 +3,32 @@ set -e
 
 root=$(cd "$(dirname "$0")" && pwd)
 outputs=$(cd "$root/../.." && pwd)/outputs/online_pd_benchmark
-config_keys=(
-    MODEL_PATH
-    DRAFT_MODEL_PATH
-    TOKENIZER_PATH
-    PD_ENV_FILE
-    NIC_NAME
-    STORE_REQUEST_TOKENS
-    DIRECT_REQUEST_TOKENS
-    PD_TEST_CASE
-    PD_CLIENT_SCRIPT
-    PD_PROXY_HOST
-    PD_STORE_SALT
-    CANN_ENV
-    P_DCP
-    DCP
-    MAXLEN
-    MAXBATCH
-    P_MAXBATCH
-    D_MAXBATCH
-    MAX_NUM_SEQS
-    P_MAX_NUM_SEQS
-    D_MAX_NUM_SEQS
-    KVMEM_BYTES
-    UTIL
-    P_UTIL
-    D_UTIL
-    BLOCK
-    INTERLEAVE
-    STORE_SEGMENT_SIZE
-    MODEL_FAMILY
-    SERVED_MODEL_NAME
-    P_HCCL_BUFFSIZE
-    D_HCCL_BUFFSIZE
-    PD_READY_TIMEOUT
-    XDG_CACHE_HOME
-)
+
+# Forward base config vars plus any PD_*/P_*/D_*/STORE_*/DIRECT_*/VLLM_ASCEND_* overrides
+# so new model families and experiment flags work without editing this script.
+collect_forwarded_env() {
+    local -n out=$1
+    local key
+    out=()
+    while IFS= read -r key; do
+        case "$key" in
+            PD_RPC_DIR) continue ;;
+            MODEL_PATH|DRAFT_MODEL_PATH|TOKENIZER_PATH|CANN_ENV|NIC_NAME|XDG_CACHE_HOME|\
+            MODEL_FAMILY|SERVED_MODEL_NAME|BLOCK|INTERLEAVE|DCP|MAXLEN|MAXBATCH|\
+            MAX_NUM_SEQS|KVMEM_BYTES|UTIL|ENABLE_SSD|CUDAGRAPH_SIZES|\
+            PD_*|P_*|D_*|STORE_*|DIRECT_*|VLLM_ASCEND_*)
+                out+=("$key=${!key}")
+                ;;
+        esac
+    done < <(compgen -e | sort)
+}
 
 create_run_dir() {
     local base=$1
     local work
     while :; do
         work="$base/$(date +%Y-%m-%d_%H-%M-%S)"
-        if mkdir "$work"; then
+        if mkdir "$work" 2>/dev/null; then
             printf '%s\n' "$work"
             return 0
         fi
@@ -59,8 +42,7 @@ print_log_paths() {
     printf 'Run directory: %s\n' "$work"
     printf 'Runner log: %s/runner.log\n' "$work"
     for role in prefill decode proxy; do
-        printf '%s log: %s/%s/%s.log\n' \
-            "$role" "$work" "$role" "$role"
+        printf '%s log: %s/%s/%s.log\n' "$role" "$work" "$role" "$role"
     done
     printf 'client log: %s/request/client.log\n' "$work"
 }
@@ -72,11 +54,9 @@ if [[ ${1:-} != --inside ]]; then
     : "${DRAFT_MODEL_PATH:?set DRAFT_MODEL_PATH to the DSpark draft weights}"
 
     mode=${1:-direct}
-    mode_suffix=
     case "$mode" in
         --store)
             mode=store
-            mode_suffix=_store
             outputs="${outputs}_store"
             ;;
         direct)
@@ -89,7 +69,7 @@ if [[ ${1:-} != --inside ]]; then
 
     if [[ -n ${MODEL_FAMILY:-} ]]; then
         model_dir="$root/$MODEL_FAMILY"
-        if [[ ! -r "$model_dir/start_prefill${mode_suffix}.sh" || ! -r "$model_dir/start_decode${mode_suffix}.sh" ]]; then
+        if [[ ! -r "$model_dir/start_prefill.sh" || ! -r "$model_dir/start_decode.sh" ]]; then
             echo "unknown model family: $MODEL_FAMILY" >&2
             exit 2
         fi
@@ -99,23 +79,17 @@ if [[ ${1:-} != --inside ]]; then
     work=$(create_run_dir "$outputs")
     for role in prefill decode proxy; do
         mkdir "$work/$role"
-        echo "[$(date -Is)] Waiting for $role startup" \
-            > "$work/$role/$role.log"
+        echo "[$(date -Is)] Waiting for $role startup" > "$work/$role/$role.log"
     done
     print_log_paths "$work"
 
     set -o pipefail
-    options=()
-    for key in "${config_keys[@]}"; do
-        if [[ -v $key ]]; then
-            options+=("$key=${!key}")
-        fi
-    done
+    collect_forwarded_env options
 
     docker exec "$PD_CONTAINER" env \
+        "${options[@]}" \
         "ASCEND_RT_VISIBLE_DEVICES=$ASCEND_RT_VISIBLE_DEVICES" \
         "PD_MODE=$mode" \
-        "${options[@]}" \
         "$root/pd_smoke.sh" --inside "$work" 2>&1 \
         | tee "$work/runner.log" || {
             rc=$?
@@ -131,16 +105,9 @@ fi
 work=${2:?missing run directory}
 cd "$work"
 
-overrides=()
-for key in \
-    ASCEND_RT_VISIBLE_DEVICES \
-    PD_MODE \
-    "${config_keys[@]}"
-do
-    if [[ -v $key ]]; then
-        overrides+=("$key=${!key}")
-    fi
-done
+collect_forwarded_env overrides
+overrides+=("ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:?missing lease}")
+overrides+=("PD_MODE=${PD_MODE:-direct}")
 
 if [[ -z ${CANN_ENV:-} ]]; then
     for candidate in \
@@ -164,10 +131,14 @@ fi
 export "${overrides[@]}"
 model_family=${MODEL_FAMILY:-kimi_k3}
 model_dir="$root/$model_family"
+if [[ ! -r "$model_dir/start_prefill.sh" || ! -r "$model_dir/start_decode.sh" ]]; then
+    echo "unknown model family or missing launcher in: $model_dir" >&2
+    exit 2
+fi
 
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 set -o pipefail
-IFS=, read -ra cards <<< "${ASCEND_RT_VISIBLE_DEVICES:?missing lease}"
+IFS=, read -ra cards <<< "$ASCEND_RT_VISIBLE_DEVICES"
 [[ ${#cards[@]} = 8 && $(printf '%s\n' "${cards[@]}" | sort -u | wc -l) = 8 ]]
 
 mkdir -p prefill decode proxy
@@ -213,20 +184,24 @@ trap 'exit 143' TERM INT
 rpc_dir=$(mktemp -d /tmp/kimi-rpc.XXXXXXXX)
 export PD_RPC_DIR=$rpc_dir
 
-kv_ports=(30000 30100)
-if [[ ${PD_MODE:-direct} == store ]]; then
-    kv_ports=(36000 36100)
-fi
-
 port_in_use() {
     (echo >/dev/tcp/127.0.0.1/$1) 2>/dev/null
 }
 
-for port in 7100 7101 7180 "${kv_ports[@]}"; do
-    if port_in_use "$port"; then
-        echo "busy port $port"
-        exit 1
-    fi
+wait_port_free() {
+    local port=$1
+    local deadline=$((SECONDS + ${PD_PORT_WAIT_TIMEOUT:-20}))
+    while port_in_use "$port"; do
+        if ((SECONDS >= deadline)); then
+            echo "busy port $port"
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+for port in 7100 7101 7180 36000 36100; do
+    wait_port_free "$port"
 done
 
 repo=$(cd "$root/../.." && pwd)
@@ -273,19 +248,14 @@ import vllm_ascend
 
 src = Path(vllm_ascend.__file__).resolve()
 print(src)
-assert src == Path(sys.argv[1]) / "vllm_ascend/__init__.py"
+assert src == Path(sys.argv[1]).resolve() / "vllm_ascend/__init__.py"
 PY
 
-suffix=
 if [[ ${PD_MODE:-direct} == store ]]; then
     mkdir -p store
-    suffix=_store
     master=$(python3 -c \
         'import sysconfig; print(sysconfig.get_path("platlib") + "/mooncake/mooncake_master")')
-    if port_in_use 50088; then
-        echo "busy master port 50088"
-        exit 1
-    fi
+    wait_port_free 50088
     setsid "$master" \
         --port 50088 \
         --eviction_high_watermark_ratio 0.9 \
@@ -303,17 +273,12 @@ if [[ ${PD_MODE:-direct} == store ]]; then
     done
 fi
 
-if [[ ! -r "$model_dir/start_prefill${suffix}.sh" || ! -r "$model_dir/start_decode${suffix}.sh" ]]; then
-    echo "unknown model family or missing launcher in: $model_dir" >&2
-    exit 2
-fi
-
 ASCEND_RT_VISIBLE_DEVICES=$(join_cards "${cards[@]:0:4}") \
-    setsid bash "$model_dir/start_prefill${suffix}.sh" \
+    setsid bash "$model_dir/start_prefill.sh" \
     >> prefill/prefill.log 2>&1 &
 pids+=($!)
 ASCEND_RT_VISIBLE_DEVICES=$(join_cards "${cards[@]:4:4}") \
-    setsid bash "$model_dir/start_decode${suffix}.sh" \
+    setsid bash "$model_dir/start_decode.sh" \
     >> decode/decode.log 2>&1 &
 pids+=($!)
 
@@ -349,7 +314,6 @@ ready() {
 
 ready 7100 health
 ready 7101 health
-mkdir -p proxy
 setsid bash "$root/start_proxy.sh" >> proxy/proxy.log 2>&1 &
 pids+=($!)
 ready 7180 openapi.json

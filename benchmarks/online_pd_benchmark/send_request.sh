@@ -7,32 +7,39 @@ write_request() {
     local name=$1
     local token=$2
     local length=$3
-    python3 - "$name" "$token" "$length" "$model" <<'PY'
+    local max_tokens=${4:-8}
+    local exact_output=${5:-0}
+    python3 - "$name" "$token" "$length" "$model" "$max_tokens" "$exact_output" <<'PY'
 import json
 import sys
 
-name = sys.argv[1]
-token = int(sys.argv[2])
-length = int(sys.argv[3])
-model = sys.argv[4]
+name, token, length, model, max_tokens, exact = (
+    sys.argv[1],
+    int(sys.argv[2]),
+    int(sys.argv[3]),
+    sys.argv[4],
+    int(sys.argv[5]),
+    int(sys.argv[6]),
+)
+payload = {
+    "model": model,
+    "prompt": [token] * length,
+    "max_tokens": max_tokens,
+    "temperature": 0,
+}
+if exact:
+    payload["min_tokens"] = max_tokens
+    payload["ignore_eos"] = True
 with open(f"{name}-request.json", "w") as file:
-    json.dump(
-        {
-            "model": model,
-            "prompt": [token] * length,
-            "max_tokens": 8,
-            "temperature": 0,
-        },
-        file,
-    )
+    json.dump(payload, file)
 PY
 }
 
 call_request() {
     local name=$1
-    local expected=$2
-    local start
-    local end
+    local expected_prompt=$2
+    local expected_completion=${3:-0}
+    local start end
     start=$(date +%s)
     curl -sS --fail-with-body --max-time 1200 \
         -H 'Content-Type: application/json' \
@@ -40,19 +47,19 @@ call_request() {
         http://127.0.0.1:7180/v1/completions \
         > "$name-response.json"
     end=$(date +%s)
-    python3 - \
-        "$name-response.json" \
-        "$name" \
-        "$start" \
-        "$end" \
-        "$expected" <<'PY'
+    python3 - "$name-response.json" "$name" "$start" "$end" "$expected_prompt" "$expected_completion" <<'PY'
 import json
 import sys
 
 response = json.load(open(sys.argv[1]))
 usage = response["usage"]
-assert usage["prompt_tokens"] == int(sys.argv[5]), usage
-assert usage["completion_tokens"] > 0, usage
+expected_prompt = int(sys.argv[5])
+expected_completion = int(sys.argv[6])
+assert usage["prompt_tokens"] == expected_prompt, usage
+if expected_completion > 0:
+    assert usage["completion_tokens"] == expected_completion, usage
+else:
+    assert usage["completion_tokens"] > 0, usage
 print(
     json.dumps(
         {
@@ -69,15 +76,9 @@ PY
 
 external_hits() {
     curl -fsS --max-time 5 http://127.0.0.1:7100/metrics |
-        awk -v allow_missing="${1:-0}" '
-            /^vllm:external_prefix_cache_hits_total(\{| )/ {
-                sum += $NF
-                found = 1
-            }
-            END {
-                if (!found && !allow_missing) exit 1
-                printf "%.0f\n", sum
-            }
+        awk '
+            /^vllm:external_prefix_cache_hits_total(\{| )/ { sum += $NF }
+            END { printf "%.0f\n", sum }
         '
 }
 
@@ -85,13 +86,12 @@ warm_request() {
     local name=$1
     local token=$2
     local length=$3
-    local before
-    local after
-    before=$(external_hits 1)
+    local before after
+    before=$(external_hits)
     write_request "$name" "$token" "$length"
     call_request "$name" "$length"
-    for attempt in {1..15}; do
-        after=$(external_hits 1)
+    for _ in {1..15}; do
+        after=$(external_hits)
         if ((after > before)); then
             echo "$name external prefix hit tokens: $((after - before))"
             return 0
@@ -104,7 +104,7 @@ warm_request() {
 
 reset_local() {
     local output=$1
-    for attempt in {1..20}; do
+    for _ in {1..20}; do
         if curl -fsS --max-time 30 \
             -X POST \
             'http://127.0.0.1:7100/reset_prefix_cache?reset_external=false' \
@@ -125,40 +125,8 @@ if [[ ${PD_TEST_CASE:-} == 128k_1k ]]; then
         echo "PD_TEST_CASE=128k_1k requires PD_MODE=store" >&2
         exit 2
     fi
-    python3 - "$model" <<'REQ'
-import json
-import sys
-
-with open("128k-request.json", "w") as file:
-    json.dump(
-        {
-            "model": sys.argv[1],
-            "prompt": [42] * 131072,
-            "max_tokens": 1024,
-            "min_tokens": 1024,
-            "ignore_eos": True,
-            "temperature": 0,
-        },
-        file,
-    )
-REQ
-    curl -sS --fail-with-body --max-time 1000 \
-        -w '%{http_code} %{time_total}\n' \
-        -H 'Content-Type: application/json' \
-        --data-binary @128k-request.json \
-        http://127.0.0.1:7180/v1/completions \
-        -o 128k-response.json \
-        > http-result.log
-    python3 - <<'PY'
-import json
-
-response = json.load(open("128k-response.json"))
-print(response["id"], response["usage"])
-assert (
-    response["usage"]["prompt_tokens"],
-    response["usage"]["completion_tokens"],
-) == (131072, 1024)
-PY
+    write_request 128k 42 131072 1024 1
+    call_request 128k 131072 1024
     exit
 fi
 

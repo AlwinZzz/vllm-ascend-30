@@ -20,6 +20,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
+    get_tp_group,
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.parallel_state import model_parallel_is_initialized
@@ -94,6 +95,12 @@ from vllm_ascend.ascend_forward_context import register_kimi_moe_quant_type
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_bf16_cache, uses_kimi_k31_gqa_draft
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.parallel_state import get_decode_megamoe_ep_group, get_mlp_tp_group
+from vllm_ascend.models.kimi_k3.decode_megamoe import (
+    create_decode_megamoe_context,
+    prepare_decode_megamoe_weights,
+    run_decode_megamoe,
+)
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -410,6 +417,7 @@ class AscendKimiMoE(nn.Module):
         use_sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
+        self.config = config
         hidden_size = config.hidden_size
         moe_intermediate_size = config.moe_intermediate_size
         num_experts = config.num_experts
@@ -552,9 +560,50 @@ class AscendKimiMoE(nn.Module):
         self.n_local_physical_experts = moe_config.num_local_experts
         self.n_redundant_experts = num_redundant_experts
 
+        self._decode_megamoe_context = None
+        if get_ascend_config().enable_decode_megamoe and self.use_latent_moe:
+            context = getattr(vllm_config, "_kimi_decode_megamoe_context", None)
+            if context is None:
+                ep_group = get_decode_megamoe_ep_group()
+                try:
+                    tp_group = get_mlp_tp_group()
+                except AssertionError:
+                    # Fine-grained MLP TP is optional.  The ordinary vLLM TP
+                    # group is the dense reduction group when it is disabled.
+                    tp_group = get_tp_group()
+                context = create_decode_megamoe_context(
+                    ep_group,
+                    tp_group,
+                    config,
+                    get_ascend_config().decode_megamoe_max_tokens,
+                )
+                vllm_config._kimi_decode_megamoe_context = context
+            self._decode_megamoe_context = context
+
+    @staticmethod
+    def _is_decode_forward() -> bool:
+        if not is_forward_context_available():
+            return False
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict) or not metadata:
+            return False
+        saw_decode = False
+        for layer_metadata in metadata.values():
+            if getattr(layer_metadata, "num_prefills", 0) != 0:
+                return False
+            if getattr(layer_metadata, "num_decode_tokens", getattr(layer_metadata, "num_decodes", 0)) > 0:
+                saw_decode = True
+        return saw_decode
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
+        if self._decode_megamoe_context is not None and self._is_decode_forward():
+            capacity = get_ascend_config().decode_megamoe_max_tokens
+            if 8 <= hidden_states.shape[0] <= capacity and hasattr(self, "_decode_megamoe_weight_payload"):
+                return run_decode_megamoe(self, hidden_states, self._decode_megamoe_context).view(
+                    num_tokens, hidden_size
+                )
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             router_logits=hidden_states,
@@ -1569,6 +1618,8 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
                 if get_ascend_config().enable_mega_kda_replayssm:
                     module._prepare_mega_weights()
                 module._prepare_kda_prolog_weights()
+            if get_ascend_config().enable_decode_megamoe and isinstance(module, AscendKimiMoE):
+                prepare_decode_megamoe_weights(module)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)

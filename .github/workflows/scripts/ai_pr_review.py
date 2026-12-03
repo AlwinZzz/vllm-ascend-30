@@ -243,7 +243,7 @@ def _load_config(args: argparse.Namespace) -> dict:
         "base_url": os.environ.get("AI_REVIEW_BASE_URL", DEFAULT_BASE_URL),
         "model": os.environ.get("AI_REVIEW_MODEL", DEFAULT_MODEL),
         "github_token": os.environ.get("GH_TOKEN", ""),
-        "api_url": os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+        "api_url": os.environ.get("GITHUB_API_URL") or "https://api.github.com",
         "repo": args.repo or os.environ.get("GITHUB_REPOSITORY", ""),
         "number": args.pr or int(os.environ.get("AI_REVIEW_PR_NUMBER", "0")),
         "dry_run": args.dry_run,

@@ -1075,6 +1075,13 @@ class AscendConfig:
         dense_tp = self.finegrained_tp_config.mlp_tensor_parallel_size or parallel.tensor_parallel_size
         if dense_tp not in (2, 4, 8):
             raise ValueError(f"Decode MegaMoE requires dense TP size in (2, 4, 8), got {dense_tp}")
+        # The fused kernel computes the shared experts itself; a pre-computed shared
+        # input from the multistream overlap cannot be consumed by it.
+        if self.multistream_overlap_shared_expert:
+            raise ValueError(
+                "enable_decode_megamoe fuses the shared experts into the Decode kernel; "
+                "set multistream_overlap_shared_expert=false"
+            )
 
     def _validate_mega_kda(self, vllm_config: VllmConfig) -> None:
         """Validate the opt-in ReplaySSM MegaKDA switch against the model config."""

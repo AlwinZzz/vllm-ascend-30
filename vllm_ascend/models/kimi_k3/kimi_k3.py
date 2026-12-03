@@ -97,9 +97,10 @@ from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_bf16_cache, uses_k
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_decode_megamoe_ep_group, get_mlp_tp_group
 from vllm_ascend.models.kimi_k3.decode_megamoe import (
+    DecodeMegaMoERunner,
     create_decode_megamoe_context,
+    is_decode_forward,
     prepare_decode_megamoe_weights,
-    run_decode_megamoe,
 )
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -582,28 +583,15 @@ class AscendKimiMoE(nn.Module):
 
     @staticmethod
     def _is_decode_forward() -> bool:
-        if not is_forward_context_available():
-            return False
-        metadata = get_forward_context().attn_metadata
-        if not isinstance(metadata, dict) or not metadata:
-            return False
-        saw_decode = False
-        for layer_metadata in metadata.values():
-            if getattr(layer_metadata, "num_prefills", 0) != 0:
-                return False
-            if getattr(layer_metadata, "num_decode_tokens", getattr(layer_metadata, "num_decodes", 0)) > 0:
-                saw_decode = True
-        return saw_decode
+        return is_decode_forward()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Decode MegaMoE is selected inside the opaque ``ascend_kimi_moe`` custom op
+        # (see DecodeMegaMoERunner): the choice must be made when an ACL graph is
+        # captured with the real decode metadata, not when torch.compile traces this
+        # forward with the memory-profiling dummy inputs.
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
-        if self._decode_megamoe_context is not None and self._is_decode_forward():
-            capacity = get_ascend_config().decode_megamoe_max_tokens
-            if 8 <= hidden_states.shape[0] <= capacity and hasattr(self, "_decode_megamoe_weight_payload"):
-                return run_decode_megamoe(self, hidden_states, self._decode_megamoe_context).view(
-                    num_tokens, hidden_size
-                )
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             router_logits=hidden_states,
@@ -1619,7 +1607,13 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
                     module._prepare_mega_weights()
                 module._prepare_kda_prolog_weights()
             if get_ascend_config().enable_decode_megamoe and isinstance(module, AscendKimiMoE):
-                prepare_decode_megamoe_weights(module)
+                capacity = get_ascend_config().decode_megamoe_max_tokens
+                prepare_decode_megamoe_weights(module, capacity)
+                # The custom op resolves the FusedMoE runner (``module.experts``) by
+                # layer name; hang the selector there so it is evaluated at capture time.
+                module.experts._decode_megamoe = DecodeMegaMoERunner(
+                    module, module._decode_megamoe_context, capacity
+                )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)

@@ -31,7 +31,13 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import (
+    KVPPConfig,
+    get_ascend_config,
+    init_ascend_config,
+    is_kimi_c8_config,
+    supports_kimi_static_c8_model,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     HardwareCapability,
@@ -520,7 +526,6 @@ class NPUPlatform(Platform):
 
         _validate_routing_replay_config(vllm_config)
         _validate_pcp_dcp_config(vllm_config)
-        _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
 
@@ -531,6 +536,8 @@ class NPUPlatform(Platform):
         validate_turboquant(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+        _resolve_kimi_mla_fp8_cache(vllm_config)
+        _validate_draft_decode_context_parallel_config(vllm_config)
 
         # 4.Make sure the config is compatible with Ascend
         _fix_incompatible_config(vllm_config)
@@ -539,6 +546,8 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        if _validate_kimi_k31_bf16_dcp(vllm_config):
+            _configure_kimi_k31_bf16_dcp_graph(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
 
@@ -1214,6 +1223,11 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 
+    from vllm_ascend.core.kv_cache_interface import (
+        requires_kimi_k31_sparse_fp8_pd_decode_graph,
+        uses_kimi_k31_gqa_draft,
+    )
+
     compilation_config = vllm_config.compilation_config
     model_config = vllm_config.model_config
     additional_config = vllm_config.additional_config
@@ -1232,6 +1246,9 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
 
     # Update compilation mode in some cases
     enforce_eager: bool = getattr(model_config, "enforce_eager", False)
+    require_sparse_fp8_decode_graph = requires_kimi_k31_sparse_fp8_pd_decode_graph(vllm_config)
+    if require_sparse_fp8_decode_graph:
+        compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
 
     # Update cudagraph_mode in some cases (read ascend_config.xlite_graph_config)
     if (xlite_config := ascend_config.xlite_graph_config).enabled:
@@ -1250,6 +1267,26 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             "Xlite graph enabled; falling back `compilation_config.cudagraph_mode` to %s (enforce_eager: %s)",
             compilation_config.cudagraph_mode,
             enforce_eager,
+        )
+
+    kv_transfer = vllm_config.kv_transfer_config
+    if (
+        is_kimi_c8_config(vllm_config)
+        and ascend_config.enable_mega_kda_replayssm
+        and (vllm_config.speculative_config is None or uses_kimi_k31_gqa_draft(vllm_config))
+        and kv_transfer is not None
+        and kv_transfer.is_kv_consumer
+        and not enforce_eager
+    ):
+        # MegaKDA's external variable-length ABI performs a synchronous copy.
+        # Keep this operator outside both graph runtimes.
+        model_config.enforce_eager = enforce_eager = True
+        compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        if vllm_config.speculative_config is not None:
+            vllm_config.speculative_config.enforce_eager = True
+        logger.warning_once(
+            "Kimi static C8 Decode runs MegaKDA ReplaySSM in eager mode because "
+            "the external operator performs a synchronous host-to-device copy."
         )
 
     if enforce_eager:
@@ -1281,6 +1318,13 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             cudagraph_mode,
         )
         compilation_config.cudagraph_mode = cudagraph_mode
+
+    if require_sparse_fp8_decode_graph and (
+        not vllm_config.use_v2_model_runner
+        or enforce_eager
+        or compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+    ):
+        raise ValueError("Kimi K3.1 sparse FP8 P/D Decode requires Runner V2 and FULL_DECODE_ONLY with eager disabled.")
 
 
 def _setup_compile_backend(
@@ -1823,13 +1867,124 @@ def _validate_deepseek_v4_tp_config(vllm_config: VllmConfig, ascend_config: Any)
         raise ValueError(f"DeepSeek {variant} supports at most TP{max_tp_size}. Got tp_size={tp_size}.")
 
 
+def _resolve_kimi_mla_fp8_cache(vllm_config: VllmConfig) -> None:
+    cache = vllm_config.cache_config
+    model = vllm_config.model_config
+    if cache.cache_dtype != "fp8" or not model.use_mla or model_uses_sfa_sparse(model):
+        return
+    if not supports_kimi_static_c8_model(model):
+        return
+
+    additional = vllm_config.additional_config or {}
+    if not is_kimi_c8_config(vllm_config):
+        if getattr(vllm_config.quant_config, "enable_fa_quant", False):
+            return
+        if "mla_cache_mode" in additional:
+            raise ValueError(
+                "Kimi dense MLA with --kv-cache-dtype fp8 and no FAKQuant weights requires mla_cache_mode=C8. "
+                "Remove the explicit mla_cache_mode or set it to C8."
+            )
+
+    # C8 owns its FP8 target cache spec and keeps the generic MLA cache dtype
+    # at auto for the ordinary MLA paths, including the BF16 draft.
+    vllm_config.additional_config = {**additional, "mla_cache_mode": "C8"}
+    cache.cache_dtype = "auto"
+    logger.info_once("Kimi dense MLA resolved --kv-cache-dtype fp8 to mla_cache_mode=C8 (target KV: FP8 E4M3 PA_NZ).")
+
+
+def _validate_kimi_k31_bf16_dcp(vllm_config: VllmConfig) -> bool:
+    from vllm_ascend.core.kv_cache_interface import is_kimi_k31_model_config
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if not is_kimi_k31_model_config(model_config):
+        return False
+    parallel = vllm_config.parallel_config
+    if parallel.decode_context_parallel_size <= 1:
+        return False
+    if vllm_config.attention_config.indexer_kv_dtype not in ("auto", "bf16"):
+        return False
+
+    cache_mode = str((vllm_config.additional_config or {}).get("mla_cache_mode", "C16")).strip().upper()
+    if (
+        model_config.dtype != torch.bfloat16
+        or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")
+        or cache_mode != "C16"
+    ):
+        raise ValueError(
+            "Kimi K3.1 BF16 indexer with DCP requires BF16 activations and main KV with mla_cache_mode=C16. "
+            "Use --dtype bfloat16 --kv-cache-dtype bfloat16 --attention-config.indexer_kv_dtype bf16."
+        )
+    if (
+        not vllm_config.use_v2_model_runner
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.tensor_parallel_size != 8
+        or parallel.decode_context_parallel_size != 8
+    ):
+        raise ValueError("Kimi K3.1 BF16 indexer with DCP requires RunnerV2, TP8, DCP8, PCP1 and PP1.")
+    return True
+
+
+def _configure_kimi_k31_bf16_dcp_graph(vllm_config: VllmConfig) -> None:
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
+
+    spec = vllm_config.speculative_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    decode_graph = (
+        not vllm_config.model_config.enforce_eager
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and kv_transfer_config is not None
+        and kv_transfer_config.kv_role == "kv_consumer"
+    )
+    if (
+        decode_graph
+        and spec is not None
+        and not spec.enforce_eager
+        and uses_kimi_k31_gqa_draft(vllm_config)
+        and not spec.draft_model_config.use_mla
+    ):
+        logger.info_once(
+            "Kimi K3.1 allows FULL_DECODE_ONLY for the target and GQA DSpark draft (draft DCP=1) on Decode."
+        )
+        return
+
+    if spec is not None:
+        spec.enforce_eager = True
+    if decode_graph:
+        logger.info_once("Kimi K3.1 sharded BF16 indexer enables FULL_DECODE_ONLY for the target on Decode.")
+        return
+
+    logger.info_once("Kimi K3.1 sharded BF16 indexer uses eager execution for target and draft.")
+    vllm_config.model_config.enforce_eager = True
+    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+
+
 def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> None:
+    from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft, uses_kimi_k31_sparse_fp8_pd
+
     speculative_config = vllm_config.speculative_config
     if speculative_config is None:
         return
 
     parallel_config = vllm_config.parallel_config
     decode_context_parallel_size = parallel_config.decode_context_parallel_size
+    sparse_fp8 = uses_kimi_k31_sparse_fp8_pd(vllm_config)
+    if sparse_fp8 and uses_kimi_k31_gqa_draft(vllm_config):
+        if vllm_config.model_config.dtype != torch.bfloat16 or speculative_config.kv_cache_dtype not in (
+            None,
+            "auto",
+            "bfloat16",
+        ):
+            raise ValueError("Kimi K3.1 sparse FP8 P/D with GQA DSpark requires BF16 activations and draft KV.")
+    if is_kimi_c8_config(vllm_config) and uses_kimi_k31_gqa_draft(vllm_config):
+        if (
+            vllm_config.model_config.dtype != torch.bfloat16
+            or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")
+            or speculative_config.kv_cache_dtype not in (None, "auto", "bfloat16")
+        ):
+            raise ValueError("Kimi static C8 with GQA DSpark requires BF16 activations and BF16 draft KV.")
     if decode_context_parallel_size <= 1:
         return
 
@@ -1851,10 +2006,6 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
         return
 
     pcp_size = parallel_config.prefill_context_parallel_size
-    if pcp_size > 1:
-        _validate_model_pcp_dcp_config(draft_model_config, pcp_size, decode_context_parallel_size)
-        return
-
     draft_parallel_config = speculative_config.draft_parallel_config
     if draft_parallel_config is not None:
         draft_tensor_parallel_size = draft_parallel_config.tensor_parallel_size
@@ -1862,6 +2013,33 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
         draft_tensor_parallel_size = speculative_config.draft_tensor_parallel_size
     else:
         draft_tensor_parallel_size = parallel_config.tensor_parallel_size
+
+    if uses_kimi_k31_gqa_draft(vllm_config):
+        if sparse_fp8 or is_kimi_c8_config(vllm_config):
+            supported = (
+                vllm_config.use_v2_model_runner
+                and parallel_config.pipeline_parallel_size == 1
+                and pcp_size == 1
+                and parallel_config.tensor_parallel_size == draft_tensor_parallel_size == 8
+                and decode_context_parallel_size == 8
+            )
+            if not supported:
+                raise ValueError(
+                    "Kimi FP8 P/D with GQA DSpark requires RunnerV2, target TP8/DCP8/PCP1/PP1 and draft TP8."
+                )
+            return
+        if not _validate_kimi_k31_bf16_dcp(vllm_config) or draft_tensor_parallel_size != 8:
+            raise ValueError(
+                "Kimi K3.1 GQA DSpark with target DCP requires the RunnerV2 BF16 TP8/DCP8/PCP1/PP1 path "
+                "and a TP8 draft."
+            )
+        # This draft retains its TP KV head shards across the entire token axis.
+        # Its effective DCP size is 1.
+        return
+
+    if pcp_size > 1:
+        _validate_model_pcp_dcp_config(draft_model_config, pcp_size, decode_context_parallel_size)
+        return
 
     total_num_attention_heads = draft_model_config.model_arch_config.total_num_attention_heads
     total_num_kv_heads = draft_model_config.get_total_num_kv_heads()

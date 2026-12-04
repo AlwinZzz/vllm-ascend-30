@@ -5,22 +5,25 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode as Mode
 
-from vllm_ascend.ascend_config import AscendConfig
+from vllm_ascend.ascend_config import AscendConfig, is_kimi_c8_config
+from vllm_ascend.platform import _resolve_kimi_mla_fp8_cache
 
 
 @pytest.fixture
 def configuration():
     config = Ns(
         model_config=Ns(
-            hf_config=Ns(model_type="kimi_linear", kv_lora_rank=512, qk_rope_head_dim=64, mla_use_output_gate=False)
+            use_mla=True,
+            hf_config=Ns(model_type="kimi_linear", kv_lora_rank=512, qk_rope_head_dim=64, mla_use_output_gate=False),
         ),
-        mla_cache_mode="C8",
+        additional_config={},
         compilation_config=Ns(cudagraph_mode=Mode.NONE),
         parallel_config=Ns(
             prefill_context_parallel_size=1, decode_context_parallel_size=8, cp_kv_cache_interleave_size=1664
         ),
         kv_transfer_config=Ns(is_kv_producer=False, kv_connector="MooncakePullConnector"),
-        cache_config=Ns(block_size=1664, enable_prefix_caching=True),
+        cache_config=Ns(block_size=1664, cache_dtype="fp8", enable_prefix_caching=True),
+        quant_config=None,
         use_v2_model_runner=True,
         speculative_config=None,
     )
@@ -229,3 +232,49 @@ def test_c8_quantize_preserves_caller_input(input_dtype):
     sample_before = sample.clone()
     _ = quantize_static_fp8(sample, 2.0)
     assert torch.equal(sample, sample_before)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_fp8_flag_selects_static_c8_on_both_pd_roles(configuration, producer):
+    configuration.kv_transfer_config.is_kv_producer = producer
+    configuration.parallel_config.decode_context_parallel_size = 1 if producer else 8
+    configuration.additional_config = {"enable_flashcomm1": True}
+    _resolve_kimi_mla_fp8_cache(configuration)
+    _resolve_kimi_mla_fp8_cache(configuration)
+
+    assert is_kimi_c8_config(configuration)
+    assert configuration.additional_config == {"enable_flashcomm1": True, "mla_cache_mode": "C8"}
+    assert configuration.cache_config.cache_dtype == "auto"
+    options = AscendConfig(mla_cache_mode="C8", sparse_kv_offload_config=Ns(enabled=False))
+    options._validate_mla_cache_mode(configuration)
+
+
+@pytest.mark.parametrize("legacy_fakquant", [True, False])
+def test_fp8_flag_preserves_fakquant_or_sparse_backend(configuration, legacy_fakquant):
+    if legacy_fakquant:
+        configuration.quant_config = Ns(enable_fa_quant=True)
+    else:
+        configuration.model_config.hf_text_config.index_topk = 2048
+    _resolve_kimi_mla_fp8_cache(configuration)
+
+    assert configuration.additional_config == {}
+    assert configuration.cache_config.cache_dtype == "fp8"
+
+
+def test_fp8_flag_rejects_explicit_c16_without_fakquant(configuration):
+    configuration.additional_config = {"mla_cache_mode": "C16"}
+    with pytest.raises(ValueError, match="requires mla_cache_mode=C8"):
+        _resolve_kimi_mla_fp8_cache(configuration)
+
+    assert configuration.additional_config == {"mla_cache_mode": "C16"}
+    assert configuration.cache_config.cache_dtype == "fp8"
+
+
+def test_fp8_flag_keeps_static_c8_dcp_geometry_checks(configuration):
+    configuration.cache_config.block_size = 768
+    configuration.parallel_config.cp_kv_cache_interleave_size = 768
+    _resolve_kimi_mla_fp8_cache(configuration)
+
+    options = AscendConfig(mla_cache_mode="C8", sparse_kv_offload_config=Ns(enabled=False))
+    with pytest.raises(ValueError, match="cp_kv_cache_interleave_size=1664"):
+        options._validate_mla_cache_mode(configuration)

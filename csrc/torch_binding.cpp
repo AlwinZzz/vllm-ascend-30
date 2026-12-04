@@ -40,7 +40,7 @@
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
 #include "moe/moe_gating_top_k/moe_gating_top_k_torch_adpt.h"
-#include "attention/sparse_flash_attention/sparse_flash_attention_torch_adpt.h"
+#include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
@@ -1196,6 +1196,128 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_npu(
     return std::tuple<at::Tensor, at::Tensor>(sparse_indices_out, sparse_values_out);
 }
 
+namespace {
+constexpr int64_t LI_HEAD_DIM = 128;
+constexpr int64_t LI_KV_HEADS = 1;
+constexpr int64_t LI_CMP_RATIO = 1;
+constexpr int64_t LI_DYNAMIC_LENGTH = -1;
+
+void check_lightning_indexer_rows(const at::Tensor& starts, const at::Tensor& lengths,
+                                 int64_t heads, int64_t topk, const c10::optional<at::Tensor>& used_query)
+{
+    TORCH_CHECK(starts.device().type() == c10::DeviceType::PrivateUse1 && starts.device() == lengths.device(),
+                "Lightning Indexer row metadata must be on the same NPU");
+    TORCH_CHECK(starts.scalar_type() == at::kInt && lengths.scalar_type() == at::kInt &&
+                starts.dim() == 1 && lengths.dim() == 1 && lengths.numel() > 0 &&
+                starts.size(0) == lengths.size(0) + 1 && starts.is_contiguous() && lengths.is_contiguous(),
+                "Expected contiguous INT32 cumulative query starts [B+1] and KV lengths [B]");
+    TORCH_CHECK(heads >= 1 && heads <= 64 && topk >= 1 && topk <= 8192,
+                "Ascend 950 Lightning Indexer V2 requires 1..64 query heads and Top-K in 1..8192");
+    TORCH_CHECK(!used_query.has_value() || (used_query->device() == starts.device() &&
+                used_query->scalar_type() == at::kInt && used_query->sizes() == lengths.sizes() &&
+                used_query->is_contiguous()), "Expected contiguous INT32 valid query lengths [B] on the same NPU");
+}
+}  // namespace
+
+void check_lightning_indexer_v2_metadata_size(int64_t metadata_size)
+{
+    TORCH_CHECK(metadata_size > 0 && metadata_size % 1024 == 0,
+                "LightningIndexerV2 metadata length must be a positive multiple of 1024, got ", metadata_size);
+}
+
+std::string get_lightning_indexer_v2_missing_symbols()
+{
+    static const std::string missing = [] {
+        std::string result;
+        for (const char* symbol : {"aclnnLightningIndexerV2GetWorkspaceSize", "aclnnLightningIndexerV2",
+                                   "aclnnLightningIndexerV2MetadataGetWorkspaceSize", "aclnnLightningIndexerV2Metadata"}) {
+            if (GetOpApiFuncAddr(symbol) == nullptr) {
+                if (!result.empty()) {
+                    result += ", ";
+                }
+                result += symbol;
+            }
+        }
+        return result;
+    }();
+    return missing;
+}
+
+bool is_lightning_indexer_v2_available()
+{
+    return get_lightning_indexer_v2_missing_symbols().empty();
+}
+
+at::Tensor npu_lightning_indexer_v2_metadata(
+    const at::Tensor& cu_seqlens_q, const at::Tensor& seqused_k, int64_t num_heads_q, int64_t topk, bool causal,
+    const c10::optional<at::Tensor>& seqused_q, int64_t metadata_size)
+{
+    check_lightning_indexer_rows(cu_seqlens_q, seqused_k, num_heads_q, topk, seqused_q);
+    check_lightning_indexer_v2_metadata_size(metadata_size);
+    const c10_npu::NPUGuard guard(cu_seqlens_q.device());
+    auto metadata = at::empty({metadata_size}, cu_seqlens_q.options());
+    // CANN's metadata wrapper represents omitted length tensors by empty INT32 tensors.
+    auto unused = at::empty({0}, cu_seqlens_q.options());
+    const auto& used_query = seqused_q.has_value() ? *seqused_q : unused;
+    const int64_t batch_size = seqused_k.size(0);
+    const int64_t mask_mode = causal ? 3 : 0;
+    char* layout_q = const_cast<char*>("TND");
+    char* layout_k = const_cast<char*>("PA_BBND");
+    EXEC_NPU_CMD(aclnnLightningIndexerV2Metadata, cu_seqlens_q, unused, used_query, seqused_k, unused,
+                 num_heads_q, LI_KV_HEADS, LI_HEAD_DIM, topk, batch_size, LI_DYNAMIC_LENGTH, LI_DYNAMIC_LENGTH,
+                 layout_q, layout_k, mask_mode, LI_CMP_RATIO, metadata);
+    return metadata;
+}
+
+std::tuple<at::Tensor, at::Tensor> npu_lightning_indexer_v2(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& weights,
+    const at::Tensor& cu_seqlens_q, const at::Tensor& seqused_k, const at::Tensor& block_table,
+    const at::Tensor& metadata, int64_t topk, bool causal, bool return_values,
+    const c10::optional<at::Tensor>& seqused_q)
+{
+    TORCH_CHECK(query.dim() == 3 && key.dim() == 4 && query.scalar_type() == at::kBFloat16 &&
+                key.scalar_type() == at::kBFloat16 && query.size(2) == LI_HEAD_DIM &&
+                key.size(0) > 0 && key.size(1) == 128 && key.size(2) == 1 && key.size(3) == LI_HEAD_DIM,
+                "Expected BF16 query [T,H,128] and paged BF16 key [blocks,128,1,128]");
+    check_lightning_indexer_rows(cu_seqlens_q, seqused_k, query.size(1), topk, seqused_q);
+    const int64_t rows = query.size(0);
+    TORCH_CHECK(query.device() == cu_seqlens_q.device() && query.device() == key.device() &&
+                query.device() == weights.device() && query.device() == block_table.device() &&
+                query.device() == metadata.device(), "Lightning Indexer tensors must be on the same NPU");
+    TORCH_CHECK(query.is_contiguous() && key.stride(3) == 1 && key.stride(1) == LI_HEAD_DIM &&
+                key.stride(0) >= key.size(1) * LI_HEAD_DIM,
+                "Expected contiguous TND query and dense rows within each physical key page");
+    TORCH_CHECK(weights.scalar_type() == at::kFloat && weights.dim() == 2 &&
+                weights.size(0) == rows && weights.size(1) == query.size(1) && weights.is_contiguous(),
+                "Lightning Indexer weights must be contiguous FP32 [T,H]");
+    // The DCP producer provides one already-cropped owner-local sequence per
+    // query. Ordinary prefill passes one full KV length per request.
+    TORCH_CHECK(rows > 0 && (causal || seqused_k.size(0) == rows),
+                "Non-causal Lightning Indexer requires one KV length per query row");
+    TORCH_CHECK(block_table.scalar_type() == at::kInt && block_table.dim() == 2 &&
+                block_table.size(0) == seqused_k.size(0) && block_table.size(1) > 0 && block_table.is_contiguous(),
+                "Expected a contiguous INT32 page table [B, pages]");
+    TORCH_CHECK(metadata.scalar_type() == at::kInt && metadata.dim() == 1 && metadata.is_contiguous(),
+                "LightningIndexerV2 metadata must be a contiguous 1-D INT32 tensor");
+    check_lightning_indexer_v2_metadata_size(metadata.size(0));
+    const c10_npu::NPUGuard guard(query.device());
+    // A TND plan can contain no work at all on a DCP owner. Unwritten
+    // rows (including any graph tail) must be empty when candidates merge.
+    auto indices = at::full({rows, 1, topk}, -1, query.options().dtype(at::kInt));
+    const auto score_options = query.options().dtype(at::kFloat);
+    auto scores = return_values ? at::full({rows, 1, topk}, -std::numeric_limits<float>::infinity(), score_options)
+                                : at::empty({0}, score_options);
+    const c10::optional<at::Tensor> absent = c10::nullopt;
+    char* layout_q = const_cast<char*>("TND");
+    char* layout_k = const_cast<char*>("PA_BBND");
+    const int64_t mask_mode = causal ? 3 : 0;
+    const int64_t return_value = return_values;
+    EXEC_NPU_CMD(aclnnLightningIndexerV2, query, key, weights, cu_seqlens_q, absent, seqused_q, seqused_k,
+                 absent, block_table, absent, metadata, topk, LI_DYNAMIC_LENGTH, layout_q, layout_k, mask_mode,
+                 LI_CMP_RATIO, return_value, indices, scores);
+    return {indices, scores};
+}
+
 std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
     const at::Tensor &query_dequant_scale, const at::Tensor &key_dequant_scale,
@@ -1209,14 +1331,16 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
     const c10::optional<at::Tensor> &output_idx_offset,
     const c10::optional<at::Tensor> &metadata,
     int64_t max_seqlen_q, c10::string_view layout_q, c10::string_view layout_k,
-    int64_t mask_mode, int64_t cmp_ratio, int64_t return_value)
+    int64_t mask_mode, int64_t cmp_ratio, int64_t return_value,
+    bool enable_dcp, int64_t cp_world, int64_t cp_rank, int64_t cp_interleave,
+    const c10::optional<at::Tensor> &causal_seqlens_kv_global)
 {
-    TORCH_CHECK(return_value == 0, "npu_quant_lightning_indexer_v2 only supports return_value=0");
     auto outputs = qli_v2::QuantLightningIndexerCandidate(
         query, key, weights, query_dequant_scale, key_dequant_scale, topk, quant_mode,
         c10::nullopt, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k,
         block_table, output_idx_offset, metadata, max_seqlen_q, layout_q, layout_k,
-        mask_mode, cmp_ratio, 3, 2048, 8);
+        mask_mode, cmp_ratio, 3, 2048, 8, enable_dcp, cp_world, cp_rank, cp_interleave,
+        causal_seqlens_kv_global, return_value);
     return {std::get<0>(outputs), std::get<1>(outputs)};
 }
 
@@ -1344,9 +1468,10 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_npu(
     int64_t num_heads_q, int64_t num_heads_k, int64_t head_dim, int64_t topk, int64_t quant_mode,
     const c10::optional<at::Tensor> &cu_seqlens_q, const c10::optional<at::Tensor> &cu_seqlens_k,
     const c10::optional<at::Tensor> &seqused_q, const c10::optional<at::Tensor> &seqused_k,
-    const c10::optional<at::Tensor> &cmp_residual_k, int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k,
-    const c10::string_view layout_q, c10::string_view layout_k, int64_t mask_mode, int64_t cmp_ratio,
-    const c10::string_view device)
+    const c10::optional<at::Tensor> &cmp_residual_k, const c10::optional<at::Tensor> &causal_seqlens_kv_global,
+    int64_t batch_size, int64_t max_seqlen_q, int64_t max_seqlen_k, const c10::string_view layout_q,
+    c10::string_view layout_k, int64_t mask_mode, int64_t cmp_ratio, int64_t enable_dcp, int64_t cp_world,
+    int64_t cp_rank, int64_t cp_kv_cache_interleave_size, const c10::string_view device)
 {
     constexpr int64_t OUTPUT_SIZE = 1024;
     at::Device output_device = at::Device(std::string(device));
@@ -1360,14 +1485,18 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_npu(
         output_device = seqused_q.value().device();
     } else if (cmp_residual_k.has_value()) {
         output_device = cmp_residual_k.value().device();
+    } else if (causal_seqlens_kv_global.has_value()) {
+        output_device = causal_seqlens_kv_global.value().device();
     }
 
     at::Tensor output = torch::empty({OUTPUT_SIZE}, torch::dtype(torch::kInt32).device(output_device));
+    if (output_device.is_meta()) return output;
     auto cu_seqlens_q_val = get_valid_tensor(cu_seqlens_q, output_device);
     auto cu_seqlens_k_val = get_valid_tensor(cu_seqlens_k, output_device);
     auto seqused_q_val = get_valid_tensor(seqused_q, output_device);
     auto seqused_k_val = get_valid_tensor(seqused_k, output_device);
     auto cmp_residual_k_val = get_valid_tensor(cmp_residual_k, output_device);
+    auto causal_seqlens_kv_global_val = get_valid_tensor(causal_seqlens_kv_global, output_device);
 
     std::string layout_q_str = std::string(layout_q);
     char *layout_q_ptr = const_cast<char *>(layout_q_str.c_str());
@@ -1375,9 +1504,10 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_npu(
     char *layout_k_ptr = const_cast<char *>(layout_k_str.c_str());
 
     EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2Metadata,
-                 cu_seqlens_q_val, cu_seqlens_k_val, seqused_q_val, seqused_k_val,
-                 cmp_residual_k_val, num_heads_q, num_heads_k, head_dim, topk, quant_mode, batch_size, max_seqlen_q,
-                 max_seqlen_k, layout_q_ptr, layout_k_ptr, mask_mode, cmp_ratio, output);
+                 cu_seqlens_q_val, cu_seqlens_k_val, seqused_q_val, seqused_k_val, cmp_residual_k_val,
+                 causal_seqlens_kv_global_val, num_heads_q, num_heads_k, head_dim, topk, quant_mode, batch_size,
+                 max_seqlen_q, max_seqlen_k, layout_q_ptr, layout_k_ptr, mask_mode, cmp_ratio, enable_dcp, cp_world,
+                 cp_rank, cp_kv_cache_interleave_size, output);
 
     return output;
 }
@@ -2949,9 +3079,28 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_sparse_attention_score_prefill", torch::kPrivateUse1, &vllm_ascend::npu_sparse_attention_score_prefill);
 
+    ops.def("is_lightning_indexer_v2_available() -> bool");
+    ops.impl("is_lightning_indexer_v2_available", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::is_lightning_indexer_v2_available);
+    ops.def("get_lightning_indexer_v2_missing_symbols() -> str");
+    ops.impl("get_lightning_indexer_v2_missing_symbols", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::get_lightning_indexer_v2_missing_symbols);
+    // Keep the historical allocation for direct callers. K3.1 workers pass the probed CANN size explicitly.
+    ops.def("npu_lightning_indexer_v2_metadata(Tensor cu_seqlens_q, Tensor seqused_k, "
+            "int num_heads_q, int topk, bool causal=False, Tensor? seqused_q=None, int metadata_size=2048) -> Tensor");
+    ops.impl("npu_lightning_indexer_v2_metadata", torch::kPrivateUse1, &vllm_ascend::npu_lightning_indexer_v2_metadata);
+    ops.def("npu_lightning_indexer_v2(Tensor query, Tensor key, Tensor weights, Tensor cu_seqlens_q, "
+            "Tensor seqused_k, Tensor block_table, Tensor metadata, int topk, "
+            "bool causal=False, bool return_values=True, Tensor? seqused_q=None) -> (Tensor, Tensor)");
+    ops.impl("npu_lightning_indexer_v2", torch::kPrivateUse1, &vllm_ascend::npu_lightning_indexer_v2);
+
     ops.def("is_minimax_sparse_attention_split_kv_available() -> bool");
     ops.impl("is_minimax_sparse_attention_split_kv_available", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::is_minimax_sparse_attention_split_kv_available);
+
+    ops.def("is_sfa_paired_page_available() -> bool");
+    ops.impl("is_sfa_paired_page_available", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::is_sfa_paired_page_available);
 
     ops.def(
         "npu_sparse_flash_attention(Tensor query, Tensor key, Tensor value,"
@@ -2969,12 +3118,23 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def(
         "npu_quant_lightning_indexer_v2_metadata(int num_heads_q, int num_heads_k, int head_dim, int topk, "
         "int quant_mode, *, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, "
-        "Tensor? seqused_k=None, Tensor? cmp_residual_k=None, int batch_size=0, int max_seqlen_q=0, "
-        "int max_seqlen_k=0, str layout_q='TND', str layout_k='PA_BBND', int mask_mode=3, int cmp_ratio=1, "
-        "str device='npu') -> Tensor"
+        "Tensor? seqused_k=None, Tensor? cmp_residual_k=None, Tensor? causal_seqlens_kv_global=None, "
+        "int batch_size=0, int max_seqlen_q=0, int max_seqlen_k=0, str layout_q='TND', str layout_k='PA_BBND', "
+        "int mask_mode=3, int cmp_ratio=1, int enable_dcp=0, int cp_world=1, int cp_rank=0, "
+        "int cp_kv_cache_interleave_size=1, str device='npu') -> Tensor"
     );
     ops.impl("npu_quant_lightning_indexer_v2_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_quant_lightning_indexer_v2_metadata_npu);
+    ops.def(
+        "npu_quant_lightning_indexer_local_candidates(Tensor query, Tensor key, Tensor weights, "
+        "Tensor query_dequant_scale, Tensor key_dequant_scale, Tensor cu_seqlens_q, Tensor seqused_k, "
+        "Tensor block_table, Tensor local_visible_lengths, Tensor metadata, int topk=2048) -> (Tensor, Tensor)"
+    );
+    ops.impl("npu_quant_lightning_indexer_local_candidates", torch::kPrivateUse1,
+             &vllm_ascend::qli_v2::QuantLightningIndexerLocalCandidates);
+    ops.impl("npu_quant_lightning_indexer_local_candidates", torch::kMeta,
+             &vllm_ascend::qli_v2::QuantLightningIndexerLocalCandidates);
+
     ops.def(
         "npu_quant_lightning_indexer_v3(Tensor query, Tensor key, Tensor weights, "
         "Tensor query_dequant_scale, Tensor key_dequant_scale, int topk, int quant_mode, *, "
@@ -2983,7 +3143,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? block_table=None, Tensor? output_idx_offset=None, Tensor? metadata=None, "
         "int max_seqlen_q=-1, str layout_q='TND', str layout_k='PA_BBND', int mask_mode=3, "
         "int cmp_ratio=1, int candidate_mode=3, int candidate_topk_blocks=2048, "
-        "int candidate_block_size=8) -> (Tensor, Tensor, Tensor)"
+        "int candidate_block_size=8, bool enable_dcp=False, int cp_world=1, int cp_rank=0, "
+        "int cp_kv_cache_interleave_size=1, Tensor? causal_seqlens_kv_global=None, int return_value=0)"
+        " -> (Tensor, Tensor, Tensor)"
     );
     ops.impl("npu_quant_lightning_indexer_v3", torch::kPrivateUse1,
              &vllm_ascend::qli_v2::QuantLightningIndexerCandidate);
@@ -3178,7 +3340,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor? metadata=None, "
             "int max_seqlen_q=-1, "
             "str layout_q=\"TND\", str layout_k=\"PA_BBND\", "
-            "int mask_mode=3, int cmp_ratio=4, int return_value=0"
+            "int mask_mode=3, int cmp_ratio=4, int return_value=0, "
+            "bool enable_dcp=False, int cp_world=1, int cp_rank=0, int cp_kv_cache_interleave_size=1, "
+            "Tensor? causal_seqlens_kv_global=None"
         ") -> (Tensor sparse_indices, Tensor sparse_values)"
         );
     ops.impl("npu_quant_lightning_indexer_v2", torch::kPrivateUse1,

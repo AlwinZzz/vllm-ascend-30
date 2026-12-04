@@ -24,6 +24,7 @@ from vllm_ascend.ops.gdn_attn_builder import (
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
 )
+from vllm_ascend.ops.kda_pcp import KimiKDAHostMetadataBackend
 from vllm_ascend.ops.triton.fla import utils as fla_utils
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices as runtime_prepare_chunk_indices,
@@ -173,6 +174,7 @@ def _make_vllm_config(
         compilation_config=SimpleNamespace(
             cudagraph_mode=cudagraph_mode,
             max_cudagraph_capture_size=None,
+            static_forward_context={},
         ),
         speculative_config=speculative_config,
         scheduler_config=SimpleNamespace(
@@ -339,12 +341,13 @@ def test_ascend_gdn_attention_uses_ascend_backend():
     from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
     from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention
 
-    assert AscendGatedDeltaNetAttention.get_attn_backend(object()) is AscendGDNFusedAttentionBackend
-    assert (
-        AscendKimiK3DeltaAttention.get_attn_backend(SimpleNamespace(use_mega_kda_replayssm=False))
-        is AscendGDNHostMetadataBackend
-    )
-    assert Glm5NextLinearAttention.get_attn_backend(object()) is AscendGDNHostMetadataBackend
+    fused_backend = AscendGatedDeltaNetAttention.get_attn_backend(object())  # type: ignore[arg-type]
+    kimi_backend = AscendKimiK3DeltaAttention.get_attn_backend(SimpleNamespace(use_mega_kda_replayssm=False))  # type: ignore[arg-type]
+    glm_backend = Glm5NextLinearAttention.get_attn_backend(object())  # type: ignore[arg-type]
+    assert fused_backend is AscendGDNFusedAttentionBackend
+    assert kimi_backend is KimiKDAHostMetadataBackend
+    assert issubclass(kimi_backend, AscendGDNHostMetadataBackend)
+    assert glm_backend is AscendGDNHostMetadataBackend
     assert AscendGDNAttentionBackend.get_builder_cls() is AscendGDNAttentionMetadataBuilder
 
 
@@ -1477,13 +1480,18 @@ def test_mega_metadata_accepts_single_state_page_with_full_verify_window(graph_m
     common = create_common_attn_metadata(BatchSpec([12] * 8, [4] * 8), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(1, 9, dtype=torch.int32).reshape(8, 1)
     common.is_prefilling = torch.zeros(8, dtype=torch.bool)
-    metadata = builder.build(
-        0,
-        common,
-        num_accepted_tokens=torch.ones(8, dtype=torch.int32),
-        num_decode_draft_tokens_cpu=torch.full((8,), 3, dtype=torch.int32),
-        mega_first_verify=torch.ones(8, dtype=torch.int32),
-    )
+    # Pure verification must ignore scratch from a preceding mixed step.
+    builder.spec_sequence_indices.fill_(-1)
+    first = torch.tensor([0, 1] * 4, dtype=torch.int32)
+    with patch.object(builder, "_copy_sequence_indices_to_device", side_effect=AssertionError("unexpected upload")):
+        metadata = builder.build(
+            0,
+            common,
+            num_accepted_tokens=torch.full((8,), 2, dtype=torch.int32),
+            num_decode_draft_tokens_cpu=torch.full((8,), 3, dtype=torch.int32),
+            mega_first_verify=first,
+        )
     assert metadata.num_spec_decodes == 8 and metadata.mega_query_lens == (4,) * 8
     assert metadata.spec_state_indices_tensor[:8, 0].tolist() == list(range(1, 9))
-    assert metadata.mega_first_verify[:8].tolist() == metadata.mega_conv_accepted_tokens[:8].tolist() == [1] * 8
+    assert metadata.mega_first_verify[:8].tolist() == first.tolist()
+    assert metadata.mega_conv_accepted_tokens[:8].tolist() == [2, 1] * 4

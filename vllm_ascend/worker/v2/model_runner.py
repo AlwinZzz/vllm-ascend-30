@@ -1,6 +1,6 @@
-# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/model_runner.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/model_runner.py
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -70,7 +70,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state
 from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend, all_mla_use_flashmla
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, uses_kimi_k31_gqa_draft
 from vllm_ascend.core.profiling_chunk_predictor import (
     _finish_profiling_chunk_timing,
     _start_profiling_chunk_timing,
@@ -97,6 +97,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.utils import (
+    enable_sfa_dcp_sharded_indexer,
     is_c8_mxfp_kv_quant,
     is_deepseek_v41,
     lmhead_tp_enable,
@@ -106,11 +107,12 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.async_utils import NonFinalPrefillSamplerOutput
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
+    mark_kimi_k31_gqa_draft_specs,
     skip_ring_state_update,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
@@ -263,6 +265,7 @@ class NPUModelRunner(GPUModelRunner):
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
         self.num_computed_tokens_event = torch.npu.Event()
+        self._computed_tokens_ready = False
         self.num_computed_tokens_stream = torch.npu.Stream()
         self.num_computed_tokens_cpu = torch.empty(
             self.max_num_reqs,
@@ -398,8 +401,15 @@ class NPUModelRunner(GPUModelRunner):
         return output
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        kv_cache_spec = super().get_kv_cache_spec()
+
+        if self.speculator is not None and uses_kimi_k31_gqa_draft(self.vllm_config):
+            kv_cache_spec = mark_kimi_k31_gqa_draft_specs(
+                self.vllm_config, kv_cache_spec, sorted(self.speculator.draft_attn_layer_names)
+            )
+
         return apply_dspark_resident_kv_specs(
-            super().get_kv_cache_spec(),
+            kv_cache_spec,
             self.vllm_config,
             self.speculator,
             sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
@@ -409,6 +419,25 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
+        if getattr(self.kv_cache_config, "block_pool_ids", None):
+            self._pool_zeroers = {
+                pool: AscendV2KVBlockZeroer(
+                    self.device,
+                    attn_groups_iter=(
+                        g
+                        for group_index, groups in enumerate(self.attn_groups)
+                        if self.kv_cache_config.block_pool_ids[group_index] == pool
+                        for g in groups
+                    ),
+                    kernel_block_sizes=self.kernel_block_sizes,
+                    static_forward_context=self.compilation_config.static_forward_context,
+                    num_blocks=capacity,
+                    cache_dtype=self.cache_config.cache_dtype,
+                )
+                for pool, (capacity, _) in self._pool_cache_views.items()
+            }
+            self.kv_block_zeroer = self._pool_zeroers[0]
+            return
         self.kv_block_zeroer = AscendV2KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
@@ -424,11 +453,40 @@ class NPUModelRunner(GPUModelRunner):
                 self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
             )
 
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if not getattr(self, "_pool_cache_views", None):
+            return super().update_requests(scheduler_output)
+
+        if not hasattr(scheduler_output, "new_block_ids_to_zero_by_pool") or not hasattr(
+            scheduler_output, "kv_cache_block_copies_by_pool"
+        ):
+            raise ValueError("Kimi K3.1 split-pool worker requires a pool-aware SchedulerOutput")
+
+        # The base method updates block tables and zeros pool 0. Its legacy
+        # copy routine walks every cache, including those owned by other pools.
+        copies = scheduler_output.kv_cache_block_copies
+        super().update_requests(replace(scheduler_output, kv_cache_block_copies=None) if copies else scheduler_output)
+        for pool, ids in (scheduler_output.new_block_ids_to_zero_by_pool or {}).items():
+            self._pool_zeroers[pool].zero_block_ids(ids)
+        if copies:
+            capacity, views = self._pool_cache_views[0]
+            copy_kv_cache_blocks_inplace(views, capacity, copies)
+        for pool, pool_copies in (scheduler_output.kv_cache_block_copies_by_pool or {}).items():
+            capacity, views = self._pool_cache_views[pool]
+            copy_kv_cache_blocks_inplace(views, capacity, pool_copies)
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        if getattr(kv_cache_config, "block_pool_ids", None):
+            from vllm.v1.worker.gpu import warmup
+
+            if not getattr(warmup, "SUPPORTS_INDEPENDENT_KV_BLOCK_POOLS", False) or not getattr(
+                vllm_model_runner.GPUModelRunner, "supports_independent_kv_block_pools", False
+            ):
+                raise ValueError("Kimi K3.1 split-pool plan requires a pool-aware vLLM worker and warmup on every rank")
         # Reinitialization can change the active attention backends.
         self._skip_spec_cpu_length_sync = False
         # Match V1's physical buffer plan without mutating the scheduler's
@@ -459,11 +517,22 @@ class NPUModelRunner(GPUModelRunner):
                 if sparse_cfg.use_fused_copy_sfa
                 else set()
             )
-        with graph_manager_wrapper(self):
+        with graph_manager_wrapper(self), self.jit_warmup_registry.activate():
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
+            self._pool_cache_views = {}
+            if getattr(kv_cache_config, "block_pool_ids", None):
+                context = self.compilation_config.static_forward_context
+                for pool, capacity, group in zip(
+                    kv_cache_config.block_pool_ids,
+                    kv_cache_config.num_blocks_per_group,
+                    kv_cache_config.kv_cache_groups,
+                    strict=True,
+                ):
+                    _, views = self._pool_cache_views.setdefault(pool, (capacity, []))
+                    views.extend(context[name].kv_cache for name in group.layer_names)
             self._uses_flashmla = any(
                 getattr(group.get_metadata_builder(0), "flashmla_state", None) is not None
                 for groups in self.attn_groups
@@ -499,7 +568,15 @@ class NPUModelRunner(GPUModelRunner):
         # throwaway model state and must not leak event/buffer bindings.
         self.model_state.device_metadata = (
             TargetDeviceMetadata()
-            if uses_a5_packed_cache() and self.model_config.architecture == "DeepseekV41ForCausalLM"
+            if uses_a5_packed_cache()
+            and (
+                self.model_config.architecture == "DeepseekV41ForCausalLM"
+                or (
+                    self.model_config.architecture == "KimiK31ForConditionalGeneration"
+                    and enable_sfa_dcp_sharded_indexer(self.vllm_config)
+                    and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+                )
+            )
             else None
         )
 
@@ -507,10 +584,12 @@ class NPUModelRunner(GPUModelRunner):
         # the worker can warm up, capture graphs or execute prefill requests.
         from vllm_ascend.ops.kda_state_copy_plan import initialize_kda_state_copy
 
-        initialize_kda_state_copy(
-            self.vllm_config.compilation_config.static_forward_context,
-            self.vllm_config.scheduler_config.max_num_seqs,
-        )
+        with self.jit_warmup_registry.activate():
+            initialize_kda_state_copy(
+                self.vllm_config.compilation_config.static_forward_context,
+                self.vllm_config.scheduler_config.max_num_seqs,
+            )
+
         copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
         if (
             callable(copy_mamba_state)
@@ -560,6 +639,10 @@ class NPUModelRunner(GPUModelRunner):
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
 
     def shutdown(self) -> None:
+        if getattr(self, "_pool_cache_views", None):
+            self._pool_cache_views.clear()
+            if hasattr(self, "_pool_zeroers"):
+                self._pool_zeroers.clear()
         # Drop C8 packet views before the parent collects tensors and
         # empties the allocator cache.
         entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
@@ -837,11 +920,15 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
-
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        spec_decode = bool(draft_tokens) and not batch_req_state.has_prefill and self.adaptive_verification is None
+        idx_mapping = (
+            self.input_buffers.spec_decode_input("idx_mapping", idx_mapping_np)
+            if spec_decode
+            else async_copy_to_gpu(idx_mapping_np, device=self.device)
+        )
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -853,17 +940,7 @@ class NPUModelRunner(GPUModelRunner):
                 ],
                 dtype=np.int32,
             )
-        attn_state = build_attn_state(
-            self.vllm_config,
-            self.input_buffers.seq_lens_np,
-            num_reqs,
-            num_scheduled_tokens_np,
-            num_valid_tokens,
-            kv_cache_config=self.kv_cache_config,
-        )
-
         # Get the number of draft tokens for each request.
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
         if not draft_tokens:
             # No draft token scheduled (common case).
@@ -886,7 +963,6 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -922,7 +998,17 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if spec_decode and np.array_equal(query_start_loc_np[: num_reqs + 1], cu_num_logits_np):
+            # One logit per query token during ordinary spec verification.
+            # Keep cu_num_logits immutable for deferred sampling. Refresh the
+            # graph-bound query buffer even when dummy runs have overwritten it.
+            offsets = self.input_buffers.spec_decode_input("offsets", query_start_loc_np)
+            query_start_loc.copy_(offsets)
+            cu_num_logits = offsets[: num_reqs + 1]
+        else:
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+            if draft_tokens and not adaptive_verification_active:
+                cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
         if adaptive_verification_active:
             cu_num_logits, query_start_loc, total_num_draft_tokens = adaptive_verification_manager.reallocate_drafts(
@@ -980,6 +1066,18 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        # prepare_pos_seq_lens uses the rejection-corrected device counters.
+        # Submit input preparation before waiting on their host mirror for FIA.
+        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        attn_state = build_attn_state(
+            self.vllm_config,
+            self.input_buffers.seq_lens_np,
+            num_reqs,
+            num_scheduled_tokens_upper_bound,
+            num_valid_tokens,
+            kv_cache_config=self.kv_cache_config,
+        )
+
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
@@ -1333,6 +1431,10 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator is not None and not is_deepseek_v41(self.model_config.hf_config)
         ) or self.sync_spec_pp_cpu_counts:
             self._copy_num_computed_tokens_to_cpu()
+            if query_start_loc is not None and not self._skip_spec_cpu_length_sync:
+                publish = getattr(self.speculator, "publish_target_counts", None)
+                if publish is not None:
+                    publish(idx_mapping, num_rejected, self.num_computed_tokens_cpu, self._wait_for_computed_tokens)
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
@@ -1356,6 +1458,13 @@ class NPUModelRunner(GPUModelRunner):
                 non_blocking=True,
             )
             self.num_computed_tokens_event.record()
+        self._computed_tokens_ready = False
+
+    def _wait_for_computed_tokens(self) -> None:
+        # Draft FIA and the next target step share the same recorded copy.
+        if not self._computed_tokens_ready:
+            self.num_computed_tokens_event.synchronize()
+            self._computed_tokens_ready = True
 
     def _update_seq_lens_cpu(
         self,
@@ -1370,8 +1479,7 @@ class NPUModelRunner(GPUModelRunner):
             (self.speculator is not None and not is_deepseek_v41(self.model_config.hf_config))
             or self.sync_spec_pp_cpu_counts
         ):
-            # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
+            self._wait_for_computed_tokens()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]

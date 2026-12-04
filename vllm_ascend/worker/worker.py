@@ -71,6 +71,11 @@ from vllm.v1.worker.workspace import init_workspace_manager
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.batch_invariant import init_batch_invariance
+from vllm_ascend.core.kv_cache_interface import (
+    AscendGQADraftFullAttentionSpec,
+    AscendGQADraftSlidingWindowSpec,
+    requires_kimi_k31_sparse_fp8_pd_decode_graph,
+)
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -100,6 +105,7 @@ from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
+    enable_sfa_dcp_sharded_indexer,
     enable_sp,
     register_ascend_customop,
     register_ascend_fla_customop,
@@ -500,6 +506,12 @@ class NPUWorker(WorkerBase):
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
         # for more details
         self.device = self._init_device()
+        if requires_kimi_k31_sparse_fp8_pd_decode_graph(self.vllm_config) and enable_sfa_dcp_sharded_indexer(
+            self.vllm_config
+        ):
+            from vllm_ascend.device.device_op import DeviceOperator
+
+            DeviceOperator.supports_native_dcp_indexer()
         # FLA import-time capability queries must run on the selected worker
         # device, and registration must finish before any model is constructed.
         register_ascend_fla_customop()
@@ -700,6 +712,12 @@ class NPUWorker(WorkerBase):
             return available_memory
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
         if not kv_cache_groups:
+            return available_memory
+        if any(
+            isinstance(spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
+            for spec in kv_cache_spec.values()
+        ):
+            # The paired SFA pool divisor already charges for the independent GQA K/V planes.
             return available_memory
         # vLLM #51718 removed the DSV4-specific packed planner. Ascend restores
         # that shared-tuple layout in patch_kv_cache_utils, so DSV4 already fits
@@ -925,6 +943,15 @@ class NPUWorker(WorkerBase):
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
+        if requires_kimi_k31_sparse_fp8_pd_decode_graph(self.vllm_config):
+            graph_manager = self.model_runner.cudagraph_manager
+            if (
+                graph_manager is None
+                or graph_manager.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+                or not (capture_sizes := graph_manager.captured_token_counts())
+            ):
+                raise RuntimeError("Decode requires FULL_DECODE_ONLY, but no full target graph was captured.")
+            logger.info("FULL_DECODE_ONLY target graphs captured for token counts %s.", capture_sizes)
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not

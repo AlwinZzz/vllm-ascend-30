@@ -13,13 +13,21 @@ from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_forward_context import MoECommType, override_mrv2_in_profile_run
+from vllm_ascend.core.kv_cache_interface import (
+    uses_kimi_k31_sparse_fp8_pd,
+    with_kimi_k31_gqa_draft_dcp_config,
+)
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
     NPUPlatform,
+    _configure_kimi_k31_bf16_dcp_graph,
+    _resolve_kimi_mla_fp8_cache,
     _setup_compile_backend,
+    _update_compilation_modes,
     _validate_deepseek_v4_tp_config,
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
+    _validate_kimi_k31_bf16_dcp,
     _validate_kv_load_failure_policy,
     _validate_parallel_config,
     _validate_pcp_dcp_config,
@@ -32,6 +40,83 @@ from vllm_ascend.utils import (
     AscendDeviceType,
     dsv4_skips_indexer_topk,
 )
+
+
+@pytest.mark.parametrize(
+    "cache_mode,mega,consumer,speculative,expect_eager",
+    [
+        ("C8", True, True, False, True),
+        ("C8", True, False, False, False),
+        ("C8", True, True, True, False),
+        ("C8", False, True, False, False),
+        ("C16", True, True, False, False),
+    ],
+)
+def test_kimi_static_c8_mega_kda_single_token_decode_uses_eager(cache_mode, mega, consumer, speculative, expect_eager):
+    compilation = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        cudagraph_capture_sizes=[8, 64],
+    )
+    config = SimpleNamespace(
+        additional_config={"mla_cache_mode": cache_mode, "enable_mega_kda_replayssm": mega},
+        compilation_config=compilation,
+        model_config=SimpleNamespace(enforce_eager=False, is_encoder_decoder=False),
+        parallel_config=SimpleNamespace(tensor_parallel_size=8),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=consumer),
+        speculative_config=SimpleNamespace(method="dspark") if speculative else None,
+    )
+    config._set_cudagraph_sizes = lambda: VllmConfig._set_cudagraph_sizes(config)
+    ascend_config = SimpleNamespace(
+        ascend_compilation_config={"enable_npugraph_ex": True},
+        enable_mega_kda_replayssm=mega,
+        xlite_graph_config=SimpleNamespace(enabled=False),
+    )
+    _update_compilation_modes(config, ascend_config)
+
+    assert config.model_config.enforce_eager is expect_eager
+    assert compilation.mode == (CompilationMode.NONE if expect_eager else CompilationMode.VLLM_COMPILE)
+    assert compilation.cudagraph_mode == (CUDAGraphMode.NONE if expect_eager else CUDAGraphMode.FULL_DECODE_ONLY)
+    assert config.additional_config["enable_mega_kda_replayssm"] is mega
+    if expect_eager:
+        with patch("vllm_ascend.platform.enable_sp", return_value=False):
+            _setup_compile_backend(config, compile_backend="test_backend")
+        assert compilation.cudagraph_capture_sizes == []
+        assert config.additional_config["ascend_compilation_config"]["enable_npugraph_ex"] is False
+
+
+@pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
+def test_kimi_hybrid_pd_keeps_kernel_interleave_after_manager_block_growth(block_size, interleave):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
+        cache_config=SimpleNamespace(block_size=block_size, cache_dtype="fp8"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=8, cp_kv_cache_interleave_size=interleave),
+        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
+        use_v2_model_runner=True,
+    )
+    with (
+        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
+        patch("vllm_ascend.platform.enable_sp", return_value=False),
+    ):
+        _validate_sfa_dcp_kv_sp(config)
+    assert config.parallel_config.cp_kv_cache_interleave_size == interleave
+
+
+@pytest.mark.parametrize("connector,interleave", [("MooncakeConnectorV2", 64), ("MooncakePullConnector", 192)])
+def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
+        cache_config=SimpleNamespace(block_size=768, cache_dtype="fp8"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=interleave),
+        kv_transfer_config=SimpleNamespace(kv_connector=connector),
+        use_v2_model_runner=True,
+    )
+    with (
+        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
+        patch("vllm_ascend.platform.enable_sp", return_value=False),
+        pytest.raises(ValueError, match="interleave.*kernel block size"),
+    ):
+        _validate_sfa_dcp_kv_sp(config)
 
 
 @pytest.mark.parametrize(
@@ -248,6 +333,204 @@ def test_eagle3_gqa_pcp_dcp_skips_tp_only_head_limit():
     )
 
     _validate_draft_decode_context_parallel_config(vllm_config)
+
+
+def _make_kimi_k31_bf16_dcp_config():
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31"), dtype=torch.bfloat16),
+        use_v2_model_runner=True,
+        cache_config=SimpleNamespace(cache_dtype="bfloat16"),
+        additional_config={"mla_cache_mode": "C16"},
+        attention_config=SimpleNamespace(indexer_kv_dtype="bf16"),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=8,
+            prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
+            tensor_parallel_size=8,
+        ),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            enforce_eager=False,
+            num_speculative_tokens_per_batch_size=None,
+            draft_parallel_config=None,
+            draft_tensor_parallel_size=8,
+            draft_model_config=SimpleNamespace(
+                use_mla=False,
+                architectures=["Qwen3DSparkModel"],
+                model_arch_config=SimpleNamespace(total_num_attention_heads=96),
+                get_total_num_kv_heads=lambda: 16,
+            ),
+        ),
+    )
+
+
+def test_kimi_k31_bf16_dcp_accepts_gqa_draft_with_tp_heads():
+    config = _make_kimi_k31_bf16_dcp_config()
+    assert _validate_kimi_k31_bf16_dcp(config)
+    _validate_draft_decode_context_parallel_config(config)
+    assert config.parallel_config.decode_context_parallel_size == 8
+
+
+@pytest.mark.parametrize("dcp_size", [1, 8])
+def test_kimi_k31_sparse_fp8_pd_keeps_dspark_kv_in_bf16(dcp_size):
+    config = _make_kimi_k31_bf16_dcp_config()
+    config.cache_config.cache_dtype = config.attention_config.indexer_kv_dtype = "fp8"
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    config.parallel_config.cp_kv_cache_interleave_size = 1664
+    config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+    config.speculative_config.kv_cache_dtype = "bfloat16"
+    assert not uses_kimi_k31_sparse_fp8_pd(config)
+
+    config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+    assert uses_kimi_k31_sparse_fp8_pd(config)
+    _validate_draft_decode_context_parallel_config(config)
+    draft_config = with_kimi_k31_gqa_draft_dcp_config(config)
+    assert draft_config.cache_config.cache_dtype == "bfloat16"
+    assert draft_config.parallel_config.decode_context_parallel_size == 1
+    assert draft_config.parallel_config.cp_kv_cache_interleave_size == 1
+    assert config.parallel_config.decode_context_parallel_size == dcp_size
+    assert config.cache_config.cache_dtype == "fp8"
+
+
+@pytest.mark.parametrize(
+    ("role", "has_dsa", "enforce_eager", "expected_mode"),
+    [
+        ("kv_consumer", True, False, CUDAGraphMode.FULL_DECODE_ONLY),
+        ("kv_consumer", True, True, None),
+        ("kv_producer", True, False, CUDAGraphMode.FULL_AND_PIECEWISE),
+        ("kv_consumer", False, False, CUDAGraphMode.FULL_AND_PIECEWISE),
+    ],
+)
+def test_kimi_k31_sparse_fp8_graph_defaults_to_decode_only_on_pd_consumer(role, has_dsa, enforce_eager, expected_mode):
+    config = _make_kimi_k31_bf16_dcp_config()
+    config.additional_config = {}
+    config.model_config.enforce_eager = enforce_eager
+    config.model_config.is_encoder_decoder = False
+    config.model_config.hf_text_config = SimpleNamespace(index_topk=2048) if has_dsa else SimpleNamespace()
+    config.cache_config.cache_dtype = config.attention_config.indexer_kv_dtype = "fp8"
+    config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", kv_role=role)
+    config.compilation_config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+    ascend_config = SimpleNamespace(ascend_compilation_config={}, xlite_graph_config=SimpleNamespace(enabled=False))
+
+    if expected_mode is None:
+        with pytest.raises(ValueError, match="FULL_DECODE_ONLY with eager disabled"):
+            _update_compilation_modes(config, ascend_config)
+    else:
+        _update_compilation_modes(config, ascend_config)
+        assert config.compilation_config.cudagraph_mode == expected_mode
+
+
+def test_kimi_static_c8_fp8_resolves_before_gqa_draft_dcp_validation():
+    config = _make_kimi_k31_bf16_dcp_config()
+    config.model_config.use_mla = True
+    config.model_config.hf_config = SimpleNamespace(model_type="kimi_k3")
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="kimi_linear", kv_lora_rank=512, qk_rope_head_dim=64
+    )
+    config.cache_config.cache_dtype = "fp8"
+    config.parallel_config.cp_kv_cache_interleave_size = 1664
+    config.additional_config = {"enable_mega_kda_replayssm": True}
+    config.speculative_config.kv_cache_dtype = None
+    config.quant_config = None
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+
+    _resolve_kimi_mla_fp8_cache(config)
+    _validate_draft_decode_context_parallel_config(config)
+    draft = with_kimi_k31_gqa_draft_dcp_config(config)
+
+    assert config.additional_config["mla_cache_mode"] == "C8"
+    assert config.parallel_config.decode_context_parallel_size == 8
+    assert config.parallel_config.cp_kv_cache_interleave_size == 1664
+    assert draft.parallel_config.tensor_parallel_size == 8
+    assert draft.parallel_config.decode_context_parallel_size == 1
+    assert draft.cache_config.cache_dtype == "auto"
+
+    config.model_config.enforce_eager = False
+    config.model_config.is_encoder_decoder = False
+    config.compilation_config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+    )
+    _update_compilation_modes(
+        config,
+        SimpleNamespace(
+            ascend_compilation_config={},
+            enable_mega_kda_replayssm=True,
+            xlite_graph_config=SimpleNamespace(enabled=False),
+        ),
+    )
+    assert config.model_config.enforce_eager
+    assert config.speculative_config.enforce_eager
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+
+    config.speculative_config.kv_cache_dtype = "fp8"
+    with pytest.raises(ValueError, match="BF16 draft KV"):
+        _validate_draft_decode_context_parallel_config(config)
+
+
+@pytest.mark.parametrize("draft_eager", [None, False])
+@pytest.mark.parametrize(
+    ("role", "enforce_eager", "mode", "expected_mode"),
+    [
+        ("kv_consumer", False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
+        ("kv_consumer", True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        ("kv_producer", False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        (None, False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        ("kv_consumer", False, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.NONE),
+    ],
+)
+def test_kimi_k31_bf16_dcp_graph_policy(role, enforce_eager, mode, expected_mode, draft_eager):
+    config = _make_kimi_k31_bf16_dcp_config()
+    config.model_config.enforce_eager = enforce_eager
+    config.speculative_config.enforce_eager = draft_eager
+    config.kv_transfer_config = None if role is None else SimpleNamespace(kv_role=role)
+    config.compilation_config = SimpleNamespace(cudagraph_mode=mode)
+    _configure_kimi_k31_bf16_dcp_graph(config)
+    assert config.model_config.enforce_eager is (expected_mode == CUDAGraphMode.NONE)
+    assert config.speculative_config.enforce_eager is (True if expected_mode == CUDAGraphMode.NONE else draft_eager)
+    assert config.compilation_config.cudagraph_mode == expected_mode
+
+
+@pytest.mark.parametrize(
+    ("method", "architecture", "use_mla", "draft_eager"),
+    [
+        ("dspark", "Qwen3DSparkModel", False, True),
+        ("dspark", "K3DSparkModel", True, False),
+        ("eagle3", "Qwen3DSparkModel", False, False),
+    ],
+)
+def test_kimi_k31_decode_keeps_target_graph_with_eager_draft(method, architecture, use_mla, draft_eager):
+    config = _make_kimi_k31_bf16_dcp_config()
+    config.model_config.enforce_eager = False
+    config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    spec = config.speculative_config
+    spec.method = method
+    spec.draft_model_config.architectures = [architecture]
+    spec.draft_model_config.use_mla = use_mla
+    spec.enforce_eager = draft_eager
+
+    _configure_kimi_k31_bf16_dcp_graph(config)
+    assert spec.enforce_eager is True
+    assert config.model_config.enforce_eager is False
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
+def test_kimi_k31_bf16_dcp_rejects_other_main_cache_formats(cache_dtype):
+    config = _make_kimi_k31_bf16_dcp_config()
+    config.cache_config.cache_dtype = cache_dtype
+    with pytest.raises(ValueError, match="BF16 activations and main KV"):
+        _validate_kimi_k31_bf16_dcp(config)
+
+
+@pytest.mark.parametrize("field,value", [("draft_tensor_parallel_size", 1), ("method", "eagle3")])
+def test_kimi_k31_dcp_keeps_tp_validation_for_other_drafts(field, value):
+    config = _make_kimi_k31_bf16_dcp_config()
+    setattr(config.speculative_config, field, value)
+    with pytest.raises(ValueError, match="draft model parallel config|a TP8 draft"):
+        _validate_draft_decode_context_parallel_config(config)
 
 
 @pytest.mark.parametrize("model_role", ["target", "draft", "alias", "non_speculative"])

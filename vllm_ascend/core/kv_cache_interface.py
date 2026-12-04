@@ -3,11 +3,12 @@
 
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from copy import copy
+from dataclasses import dataclass, field, replace
 
 import torch
 from typing_extensions import Self
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -22,6 +23,124 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+from vllm_ascend.ascend_config import is_kimi_c8_config, supports_kimi_static_c8_model
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendGQADraftFullAttentionSpec(FullAttentionSpec):
+    """Full-history GQA cache owned by the Kimi K3.1 DSpark draft."""
+
+    is_draft: bool = field(default=True, init=False)
+    separate_block_pool: bool = False
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return cdiv(max_len, self.block_size)
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return cdiv(vllm_config.model_config.max_model_len, self.block_size) * self.page_size_bytes
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendGQADraftSlidingWindowSpec(SlidingWindowSpec):
+    """Sliding-window GQA cache owned by the Kimi K3.1 DSpark draft."""
+
+    is_draft: bool = field(default=True, init=False)
+    separate_block_pool: bool = False
+    # The paired planner checks the target indexer layout before granting
+    # this capability. Worker projection retains it for local pool sizing.
+    can_overlay_indexer: bool = field(default=False, compare=False)
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return cdiv(max_len, self.block_size)
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return (
+            self.max_admission_blocks_per_request(
+                max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+                max_model_len=vllm_config.model_config.max_model_len,
+            )
+            * self.page_size_bytes
+        )
+
+
+def is_kimi_k31_model_config(model_config: ModelConfig | None) -> bool:
+    """Recognize both the K3.1 wrapper and its typed text configuration."""
+    hf_config = getattr(model_config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
+
+
+def uses_kimi_k31_bf16_cache(vllm_config: VllmConfig) -> bool:
+    """Select the native BF16 K3.1 handoff contract."""
+    model = getattr(vllm_config, "model_config", None)
+    cache = getattr(vllm_config, "cache_config", None)
+    attention = getattr(vllm_config, "attention_config", None)
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    return (
+        getattr(getattr(model, "hf_config", None), "model_type", None) == "kimi_k31"
+        and getattr(model, "dtype", None) == torch.bfloat16
+        and getattr(cache, "cache_dtype", None) in ("auto", "bfloat16")
+        and getattr(attention, "indexer_kv_dtype", "auto") in ("auto", "bfloat16", "bf16")
+        and (not isinstance(additional, dict) or str(additional.get("mla_cache_mode", "C16")).strip().upper() != "C8")
+    )
+
+
+def uses_kimi_k31_gqa_draft(vllm_config: VllmConfig) -> bool:
+    """Select a Kimi GQA draft that keeps its TP-sharded heads on every token."""
+    model = getattr(vllm_config, "model_config", None)
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    draft = getattr(speculative_config, "draft_model_config", None)
+    return (
+        (is_kimi_k31_model_config(model) or (is_kimi_c8_config(vllm_config) and supports_kimi_static_c8_model(model)))
+        and getattr(speculative_config, "method", None) == "dspark"
+        and "Qwen3DSparkModel" in (getattr(draft, "architectures", None) or ())
+    )
+
+
+def uses_kimi_k31_sparse_fp8_pd(vllm_config: VllmConfig) -> bool:
+    """Identify the packed main KV and sharded FP8 indexer handoff."""
+    from vllm_ascend.utils import model_uses_sfa_sparse
+
+    model = getattr(vllm_config, "model_config", None)
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return (
+        is_kimi_k31_model_config(model)
+        and model_uses_sfa_sparse(model)
+        and getattr(transfer, "kv_connector", None) in ("MooncakeConnectorV2", "MooncakePullConnector")
+        and getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "fp8"
+        and getattr(getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None) == "fp8"
+    )
+
+
+def requires_kimi_k31_sparse_fp8_pd_decode_graph(vllm_config: VllmConfig) -> bool:
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return getattr(transfer, "kv_role", None) == "kv_consumer" and uses_kimi_k31_sparse_fp8_pd(vllm_config)
+
+
+def get_kv_cache_dcp_size(spec: KVCacheSpec, process_dcp_size: int) -> int:
+    """Use the process DCP size for sharded cache groups and 1 for the GQA draft."""
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        spec = spec.first_spec
+    if isinstance(spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)):
+        return 1
+    return process_dcp_size
+
+
+def with_kimi_k31_gqa_draft_dcp_config(vllm_config: VllmConfig) -> VllmConfig:
+    """Retain TP and the shared forward context while configuring draft attention."""
+    if not uses_kimi_k31_gqa_draft(vllm_config):
+        return vllm_config
+    sparse_fp8 = uses_kimi_k31_sparse_fp8_pd(vllm_config)
+    if vllm_config.parallel_config.decode_context_parallel_size == 1 and not sparse_fp8:
+        return vllm_config
+    draft_config = copy(vllm_config)
+    draft_config.parallel_config = copy(vllm_config.parallel_config)
+    draft_config.parallel_config.decode_context_parallel_size = 1
+    draft_config.parallel_config.cp_kv_cache_interleave_size = 1
+    draft_config.cache_config = copy(vllm_config.cache_config)
+    if sparse_fp8:
+        draft_config.cache_config.cache_dtype = "bfloat16"
+    return draft_config
 
 
 def resolve_dcp_cache_block_sizes(
@@ -204,6 +323,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # Per-rank query heads used by FlashMLA layout selection. Auxiliary MLA
     # caches without query heads use the one-latent-head cache contract.
     num_heads: int = 1
+    # v0.32 has no upstream ownership field. Keep it on Ascend specs so
+    # paired K3.1 target/draft pages retain independent physical regions.
+    is_draft: bool = field(default=False, compare=False)
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
     # Sparse C8 changes the main cache into one packed byte tensor. Keep that
@@ -239,6 +361,16 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # stride. vLLM main removed this field from AttentionSpec, but it remains
     # part of the Ascend runner/backend contract.
     indexes_kv_by_block_stride: bool = False
+
+    # AttentionGroup replaces block_size with the kernel size for builders.
+    # Keep the manager page size for DCP table expansion and address mapping.
+    block_table_block_size: int | None = None
+
+    def copy_with_new_block_size(self, block_size: int) -> Self:
+        return replace(
+            super().copy_with_new_block_size(block_size),
+            block_table_block_size=self.block_table_block_size or self.block_size,
+        )
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
@@ -315,6 +447,10 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             static_fp8_kernel_block_size=first_spec.static_fp8_kernel_block_size,
             store_on_host=first_spec.store_on_host,
             indexes_kv_by_block_stride=first_spec.indexes_kv_by_block_stride,
+            # A merged mixed group must remain in the target lookup. Per-layer
+            # draft ownership is retained by UniformTypeKVCacheSpecs where
+            # target and draft have distinct physical layouts.
+            is_draft=all(spec.is_draft for spec in specs),
         )
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
@@ -333,8 +469,14 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     The scheduler should treat this as a full-attention-compatible cache so it
     can share block ids with the MLA cache in the same UniformType group. The
-    model runner still allocates it as an independent physical cache tensor.
+    indexer retains its own physical cache region, separate from the MLA cache.
     """
+
+    # v30 pool accounting has no model config argument. Preserve explicit
+    # planner ownership through worker projection and dataclass replacements.
+    is_paired_sfa: bool = field(default=False, compare=False)
+
+    is_draft: bool = field(default=False, compare=False)
 
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
@@ -343,6 +485,23 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
 
+    block_table_block_size: int | None = None
+
+    def copy_with_new_block_size(self, block_size: int) -> Self:
+        return replace(
+            super().copy_with_new_block_size(block_size),
+            block_table_block_size=self.block_table_block_size or self.block_size,
+        )
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        # The V2 layout planner derives strides from stored row bytes. Include
+        # replicated K/scale regions so its descriptors cover the full page;
+        # the indexer reshape still exposes component-major K/scale views.
+        return self.sfa_dcp_replicated_indexer_size * (
+            self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
+        )
+
     @property
     def page_size_bytes(self) -> int:
         return self.real_page_size_bytes
@@ -350,11 +509,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     @property
     def real_page_size_bytes(self) -> int:
         num_heads_per_page = self.block_size * self.num_kv_heads
-        return (
-            self.sfa_dcp_replicated_indexer_size
-            * num_heads_per_page
-            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
-        )
+        return num_heads_per_page * self.state_content_size_bytes
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:
@@ -453,11 +608,14 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
 class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
 
-    ``block_size`` is the physical ring capacity; ``compress_ratio`` defines
-    pool boundaries independently. The dedicated manager never slides or grows.
+    ``block_size`` is the logical pool size (``compress_ratio``), while
+    ``ring_capacity`` also retains speculative rows. The dedicated manager
+    owns one complete ring per request and never slides or grows it.
     """
 
     compress_ratio: int
+    ring_capacity: int
+    dcp_sharded: bool = False
     model_version: str = "glm5_next"
     cache_role: str = "indexer_tail"
     indexes_kv_by_block_stride: bool = True
@@ -471,9 +629,17 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
         return False
 
     @property
+    def storage_block_size(self) -> int:
+        return self.ring_capacity
+
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        # One logical pool block owns the whole ring, including lookahead.
+        return self.ring_capacity
+
+    @property
     def unpadded_page_size_bytes(self) -> int:
         # The tail stores a fixed K/gate pair; the parent handles page padding.
-        return 2 * self.block_size * self.head_size * get_dtype_size(self.dtype)
+        return 2 * self.ring_capacity * self.head_size * get_dtype_size(self.dtype)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -481,8 +647,10 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
             raise ValueError(f"Indexer K-pool tail must use FP32, got {self.dtype}.")
         if self.num_kv_heads != 1 or self.head_size <= 0:
             raise ValueError("Indexer K-pool tail requires one K/gate pair with positive head size.")
-        if self.compress_ratio <= 1 or self.block_size < self.compress_ratio:
+        if self.compress_ratio <= 1 or self.ring_capacity < self.compress_ratio:
             raise ValueError("Tail ring capacity must be at least the compression ratio, which must exceed one.")
+        if self.block_size != self.compress_ratio:
+            raise ValueError("Tail logical block size must equal the compression ratio.")
         if self.sliding_window != self.compress_ratio:
             raise ValueError("Tail sliding_window describes the logical pool size and must equal compress_ratio.")
 
@@ -506,6 +674,7 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
             isinstance(spec, AscendIndexerKPoolTailSpec)
             and spec.block_size == self.block_size
             and spec.compress_ratio == self.compress_ratio
+            and spec.ring_capacity == self.ring_capacity
             for spec in kv_cache_specs.values()
         )
 
@@ -521,6 +690,9 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 def register_ascend_kv_cache_specs() -> None:
     from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
+
+    KVCacheSpecRegistry.register(AscendGQADraftFullAttentionSpec, FullAttentionManager, FullAttentionSpec)
+    KVCacheSpecRegistry.register(AscendGQADraftSlidingWindowSpec, SlidingWindowManager, SlidingWindowSpec)
 
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendCircularBufferSpec,

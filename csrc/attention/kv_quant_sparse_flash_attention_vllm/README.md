@@ -1,5 +1,47 @@
 # KvQuantSparseFlashAttentionVllm
 
+## Kimi K3.1 在 Ascend 950 上使用 recipes QSFA
+
+在运行 vLLM worker 的 Linux aarch64、Python 3.12 环境中，安装 recipes 146 批次的配套 wheel。
+下载 [CANNBot DSL](http://60.204.199.242/kimici8/download/146/framework/cannbot_dsl-0.8.0-cp312-cp312-manylinux_2_28_aarch64.whl)
+和 [Native 算子包](http://60.204.199.242/kimici8/download/146/wheel/cannbot_arena_net-0.3.0.post5-cp312-cp312-linux_aarch64.whl) 到 `/data/pkgs`，执行
+
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+python -m pip install /data/pkgs/cannbot_dsl-0.8.0-cp312-cp312-manylinux_2_28_aarch64.whl
+python -m pip install /data/pkgs/cannbot_arena_net-0.3.0.post5-cp312-cp312-linux_aarch64.whl
+python -c 'from ops.kv_quant_sparse_flash_attention import kv_quant_sparse_flash_attention'
+```
+
+部署本版 vLLM-Ascend 并重启 worker 后，K3.1 的 FP8 E4M3 分页 QSFA 会自动选择 DSL。
+首次调用的日志包含 `dispatching CANNBot DSL QSFA`。DCP 使用本 rank 的 block table 和 KV 长度，
+以 `sparse_mode=0` 获取跨卡合并所需的 FP32 max/sum。普通 decode 使用 `sparse_mode=3`。
+普通多卡 TP 的 causal prefill 和包含 prefill 的混合 batch 沿用原生算子。按 token 切分的 CP prefill 使用 DSL。
+
+DSL 直接读取 vLLM 管理的 656 字节 KV 行，支持页间 stride。K/V 共享同一缓存。
+例如，使用 MRV2 和 `--block-size 1664` 时，vLLM 已将每个管理块拆为 13 个 128-token 算子页，DSL 直接使用对应的页表。
+该批次发布的 Q 头数为 8、64、96、128，其他 1–128 范围内的头数向上补齐，输出和 DCP 统计按原头数裁剪。
+未安装 Native 包或缓存布局与该 DSL 不匹配时走原有路径。
+
+安装后可在本仓库验证分页数值和图重放：
+
+```bash
+python -m pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_qsfa_native_heads.py -k kimi_dsl
+```
+
+## A3/A5 原生 headnum 接入
+
+A3/A5 的原生量化 SFA 路径使用 `_C_ascend.npu_kv_quant_sparse_flash_attention_vllm`，
+依赖 [PR #54](https://github.com/hust17yixuan/vllm-ascend-kimi/pull/54) 的
+query group 1..128 支持。12/24/96 heads 直接传入，不再补齐或裁剪输出及 max/sum。
+A3/A5 的量化 DCP 统一保留完整 packed query，由 adaptor 处理连续化，均不做 head padding。
+非量化 SFA 的独立 padding 保持原样，无需外部 QSFA V2 包或新增 Torch 绑定。
+
+更新并编译包含 #54 的自定义算子后，运行 `test_qsfa_native_heads.py`，
+覆盖原生 heads、RoPE0/64、DCP max/sum 和变输入图重放。
+现有内核仅在返回 LSE 时裁剪尾部 `-1`，因此统一接入始终请求 max/sum；
+调用方不需要 LSE 时仍只返回 attention 输出。
+
 ## 产品支持情况
 
 |产品      | 是否支持 |
@@ -48,7 +90,7 @@
       <tr>
           <td>query</td>
           <td>输入</td>
-          <td>attention结构的Q输入，不支持非连续。query由相同数据类型的q_nope和q_rope按D维度拼接得到。layout_query为"BSND"时shape为[B, Q_S, Q_N, Q_D]。layout_query为"TND"时shape为[Q_T, Q_N, Q_D]。其中Q_D = 512 + rope_head_dim。A2/A3支持Q_D为512（rope_head_dim=0）或576（rope_head_dim=64）；A5 INT8和FLOAT8_E4M3FN场景同样支持这两种Q_D，HiFloat8场景仍仅支持576。rope_head_dim=0时query仅包含q_nope；Q_N值支持1/2/4/8/16/32/48/64/128。</td>
+          <td>attention结构的Q输入，不支持非连续。query由相同数据类型的q_nope和q_rope按D维度拼接得到。layout_query为"BSND"时shape为[B, Q_S, Q_N, Q_D]。layout_query为"TND"时shape为[Q_T, Q_N, Q_D]。其中Q_D = 512 + rope_head_dim。A2/A3支持Q_D为512（rope_head_dim=0）或576（rope_head_dim=64）；A5 INT8和FLOAT8_E4M3FN场景同样支持这两种Q_D，HiFloat8场景仍仅支持576。rope_head_dim=0时query仅包含q_nope；Q_N值支持[1,128]。</td>
           <td>FLOAT16、BFLOAT16</td>
           <td>ND</td>
       </tr>
@@ -226,7 +268,6 @@
 ## 约束说明
 
 - 该接口支持图模式。
-- 参数query shape中：<term>Atlas A3 系列产品</term>、<term>Atlas A2 系列产品</term>：Q_N不支持48。
 - 参数key、value数据类型要求：
     - <term>Ascend 950PR&950DT 系列产品</term>：仅支持float8_e4m3、int8、hifloat8数据类型。
     - <term>Atlas A3 系列产品</term>、<term>Atlas A2 系列产品</term>：仅支持int8数据类型。
@@ -253,19 +294,20 @@ rope_head_dim=0表示输入中没有RoPE分支，不需要调用方补齐64维Ro
 
 ### 测试入口
 
-在仓库根目录、已编译并安装自定义算子的A2/A3环境中运行：
+在仓库根目录、已编译并安装自定义算子的环境中运行统一测试文件：
 
 ```bash
 python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_kv_quant_sparse_flash_attention_vllm.py
-python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_kv_quant_sparse_flash_attention_vllm_rope0.py
 ```
 
-原测试继续使用原有随机golden和精度阈值。新增[rope0测试](../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_kv_quant_sparse_flash_attention_vllm_rope0.py)
-共53项，仅在A2/A3硬件配置上运行，覆盖FP16/BF16、rope0/64、PA与TND、batch与尾块、
-LSE开关、图捕获/修改KV后的重放，以及非法RoPE维度和输入shape。
+[统一测试文件](../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_kv_quant_sparse_flash_attention_vllm.py)
+保留原有随机golden和精度阈值，并包含已合入同一文件的rope0/64回归用例。
+各测试函数保留各自的设备判断，A5专属用例与A2/A3的rope0/64用例分别执行。
+后者覆盖FP16/BF16、PA与TND、batch与尾块、LSE开关、图捕获/修改KV后的重放，
+以及非法RoPE维度和输入shape。
 随机紧凑输入与显式补零输入做逐位对照；均匀attention用例以独立计算的选中V均值验证精度，
 并校验有效query行的softmax_max、softmax_sum及LSE。
-两项Python接入测试调用真实RMSNorm/INT8量化、cache写入和attention路径，
+Python接入用例调用真实RMSNorm/INT8量化、cache写入和attention路径，
 验证空RoPE、FLOAT32 scale字节、slot=-1不写cache以及独立均值精度。
 
 ### Python SFA接入
@@ -293,7 +335,7 @@ A5复用现有C8接口和NoPE512布局，key/value数据类型支持INT8和FLOAT
 使用 `attention_mode=2`、`key_quant_mode=2`、`value_quant_mode=2`、
 `quant_scale_repo_mode=1`、`tile_size=128` 和 `sparse_block_size=1`。
 RoPE0场景下调用方无需提供补零的RoPE数据，`scale_value`保持模型原值。
-A5当前只写attention输出，应使用 `return_softmax_lse=False`。
+A5 的 max/sum 输出供 DCP LSE 合并使用。
 HiFloat8继续仅支持原有RoPE64路径。
 
 内核按实际输入维度读取GM数据和scale，保留原有672字节UB行跨距，

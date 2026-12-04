@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-
 import math
 from dataclasses import replace
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
     generate_scheduler_kv_cache_config,
+    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -28,14 +28,17 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 import vllm_ascend.patch.platform.patch_kv_cache_utils as kv_cache_utils_patch
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
+    AscendGQADraftSlidingWindowSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    get_kv_cache_dcp_size,
     register_ascend_kv_cache_specs,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -44,7 +47,6 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     get_kv_cache_coordinator,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_utils import (
-    _ascend_resolve_kv_cache_block_sizes,
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
     _get_kv_cache_config_deepseek_v4_main,
     group_and_unify_kv_cache_specs,
@@ -107,17 +109,28 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
     groups = [KVCacheGroupSpec(["full"], full)]
     if with_private_tail:
         tail = AscendIndexerKPoolTailSpec(
-            block_size=9, sliding_window=4, compress_ratio=4, num_kv_heads=1, head_size=8, dtype=torch.float32
+            block_size=4,
+            ring_capacity=9,
+            sliding_window=4,
+            compress_ratio=4,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float32,
         )
         groups.append(KVCacheGroupSpec(["tail"], UniformTypeKVCacheSpecs.from_specs({"tail": tail})))
     cfg = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups)
-    scheduler_size, hash_size = _ascend_resolve_kv_cache_block_sizes(
+    scheduler_size, hash_size = resolve_kv_cache_block_sizes(
         cfg,
         SimpleNamespace(
-            cache_config=SimpleNamespace(enable_prefix_caching=False, block_size=full.block_size),
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa")),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=False, block_size=full.block_size, prefix_match_unit=None
+            ),
+            kv_transfer_config=None,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
     )
+    # The physical nine-row ring must not enlarge logical scheduling units.
     assert scheduler_size == hash_size == full.block_size
     coordinator = get_kv_cache_coordinator(
         cfg,
@@ -154,14 +167,21 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
 
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("scheduler_size", [16, 32])
-def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrapped, scheduler_size):
+@pytest.mark.parametrize("ring_capacity", [4, 9])
+def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrapped, scheduler_size, ring_capacity):
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     full = FullAttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
-        block_size=4, sliding_window=4, compress_ratio=4, num_kv_heads=1, head_size=8, dtype=torch.float32
+        block_size=4,
+        ring_capacity=ring_capacity,
+        sliding_window=4,
+        compress_ratio=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
     )
     group_tail = UniformTypeKVCacheSpecs.from_specs({"tail": tail}) if wrapped else tail
     cfg = KVCacheConfig(
@@ -169,6 +189,10 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec(["full"], full), KVCacheGroupSpec(["tail"], group_tail)],
     )
+    resolved_scheduler_size, hash_size = resolve_kv_cache_block_sizes(
+        cfg, _make_vllm_config(enable_prefix_caching=True, dcp=1, prefix_match_unit=16)
+    )
+    assert resolved_scheduler_size == scheduler_size
     coordinator = AscendHybridKVCacheCoordinator(
         cfg,
         max_model_len=4096,
@@ -177,8 +201,8 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
         enable_kv_cache_events=False,
         dcp_world_size=1,
         pcp_world_size=1,
-        hash_block_size=16,
-        scheduler_block_size=scheduler_size,
+        hash_block_size=hash_size,
+        scheduler_block_size=resolved_scheduler_size,
         max_in_flight_tokens=64,
     )
     full_mgr, tail_mgr = coordinator.single_type_managers
@@ -210,6 +234,47 @@ def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:
     return KVCacheTensor(size=size, layers=layer_names, layer_stride=0, block_stride=0, offset=0)
 
 
+@pytest.mark.parametrize("dcp", [1, 2])
+def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp):
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
+    full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    tail = AscendIndexerKPoolTailSpec(
+        block_size=4,
+        ring_capacity=9,
+        sliding_window=4,
+        compress_ratio=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+    )
+    mamba = MambaSpec(block_size=4480, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+    cfg = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec([name], spec) for name, spec in (("full", full), ("tail", tail), ("mamba", mamba))
+        ],
+    )
+    scheduler_size, hash_size = resolve_kv_cache_block_sizes(
+        cfg, _make_vllm_config(enable_prefix_caching=True, dcp=dcp)
+    )
+    assert (scheduler_size, hash_size) == (4480 * dcp, 4480)
+    coordinator = AscendHybridKVCacheCoordinator(
+        cfg,
+        max_model_len=131072,
+        use_eagle=False,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=dcp,
+        pcp_world_size=1,
+        hash_block_size=hash_size,
+        scheduler_block_size=scheduler_size,
+        max_in_flight_tokens=4480,
+    )
+    assert coordinator._cache_hit_alignment_tokens == 4480
+
+
 def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
@@ -218,7 +283,13 @@ def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():
         MambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
         SlidingWindowMLASpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, sliding_window=16),
         AscendIndexerKPoolTailSpec(
-            block_size=4, sliding_window=4, compress_ratio=4, num_kv_heads=1, head_size=8, dtype=torch.float32
+            block_size=4,
+            ring_capacity=4,
+            sliding_window=4,
+            compress_ratio=4,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float32,
         ),
     ]
     cfg = KVCacheConfig(
@@ -406,6 +477,7 @@ def _make_vllm_config(
     prefix_match_unit: int | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         cache_config=SimpleNamespace(
             block_size=block_size,
             enable_prefix_caching=enable_prefix_caching,
@@ -473,28 +545,35 @@ def test_ascend_mla_merge_preserves_upstream_layout_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    ("enable_prefix_caching", "expected_hash_block_size"),
+    ("enable_prefix_caching", "mamba_cache_mode", "expected_hash_block_size"),
     [
-        pytest.param(False, math.lcm(16, 32) * 2, id="dcp-without-prefix-caching"),
-        pytest.param(True, math.gcd(16, 32), id="dcp-with-prefix-caching"),
+        pytest.param(False, "none", 64, id="dcp-without-prefix-caching"),
+        pytest.param(True, "none", 64, id="dcp-without-aligned-checkpoints"),
+        pytest.param(True, "align", 32, id="dcp-with-aligned-checkpoints"),
     ],
 )
 def test_resolve_kv_cache_block_sizes_with_cp_hybrid_groups(
     enable_prefix_caching: bool,
+    mamba_cache_mode: str,
     expected_hash_block_size: int,
 ) -> None:
-    kv_cache_config = _make_hybrid_kv_cache_config(full_block_size=16, mamba_block_size=32)
+    kv_cache_config = _make_hybrid_kv_cache_config(full_block_size=16, mamba_block_size=64)
+    mamba_group = kv_cache_config.kv_cache_groups[1]
+    kv_cache_config.kv_cache_groups[1] = replace(
+        mamba_group, kv_cache_spec=replace(mamba_group.kv_cache_spec, mamba_cache_mode=mamba_cache_mode)
+    )
     vllm_config = _make_vllm_config(
         enable_prefix_caching=enable_prefix_caching,
         dcp=2,
     )
 
-    scheduler_block_size, hash_block_size = _ascend_resolve_kv_cache_block_sizes(
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
         kv_cache_config,
         vllm_config,
     )
 
-    expected_scheduler_block_size = math.lcm(16, 32) * 2
+    # Only token-history attention is sharded; recurrent state keeps its span.
+    expected_scheduler_block_size = math.lcm(16 * 2, 64)
     assert scheduler_block_size == expected_scheduler_block_size
     assert hash_block_size == expected_hash_block_size
 
@@ -530,6 +609,7 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
     )
     state_spec = AscendIndexerKPoolTailSpec(
         block_size=16,
+        ring_capacity=16,
         sliding_window=16,
         compress_ratio=16,
         num_kv_heads=1,
@@ -590,7 +670,7 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
     assert vllm_config.cache_config.block_size == 16
     assert state_spec.block_size == state_spec.compress_ratio == 16
     assert not state_spec.prefix_cacheable
-    scheduler_block_size, hash_block_size = _ascend_resolve_kv_cache_block_sizes(
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
         scheduler_config,
         vllm_config,
     )
@@ -623,6 +703,7 @@ def test_glm5_next_single_cacheable_group_ignores_private_tail_block_size() -> N
     )
     tail_spec = AscendIndexerKPoolTailSpec(
         block_size=16,
+        ring_capacity=16,
         sliding_window=16,
         compress_ratio=16,
         num_kv_heads=1,
@@ -646,11 +727,11 @@ def test_glm5_next_single_cacheable_group_ignores_private_tail_block_size() -> N
     )
 
     # Match EngineCore: the tail participates in the global minimum before
-    # resolve filters request-private groups from prefix-cache planning.
+    # resolve excludes request-private groups from prefix hashing.
     assert vllm_config.cache_config.block_size == tail_spec.block_size
     assert not tail_spec.prefix_cacheable
 
-    assert _ascend_resolve_kv_cache_block_sizes(kv_cache_config, vllm_config) == (384, 384)
+    assert resolve_kv_cache_block_sizes(kv_cache_config, vllm_config) == (384, 384)
 
 
 def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> None:
@@ -691,6 +772,96 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
     for group in grouped_specs[:2]:
         spec = next(iter(group.kv_cache_specs.values()))
         assert KVCacheSpecRegistry.get_manager_class(spec) is FullAttentionManager
+
+
+def test_kimi_static_c8_gqa_draft_keeps_its_own_page_size_and_dcp():
+    specs = _make_kimi_k3_dspark_kv_cache_specs(block_size=1664, page_size=1664 * 576)
+    for name, spec in specs.items():
+        if isinstance(spec, AscendMLAAttentionSpec):
+            specs[name] = replace(spec, dtype=torch.float8_e4m3fn, static_fp8_pa_nz=True)
+        elif isinstance(spec, FullAttentionSpec):
+            specs[name] = AscendGQADraftSlidingWindowSpec(
+                block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048
+            )
+
+    groups = kv_cache_utils_patch._kimi_c8_mixed_page_groups(specs)
+
+    assert groups is not None
+    assert [len(group.layer_names) for group in groups] == [24, 23, 23, 23, 5]
+    assert [group.kv_cache_spec.block_size for group in groups] == [1664] * 4 + [128]
+    assert get_kv_cache_dcp_size(groups[0].kv_cache_spec, 8) == 8
+    assert get_kv_cache_dcp_size(groups[-1].kv_cache_spec, 8) == 1
+    assert isinstance(groups[-1].kv_cache_spec, AscendGQADraftSlidingWindowSpec)
+
+
+def test_kimi_static_c8_gqa_draft_uses_disjoint_backing_and_can_zero_pages(monkeypatch):
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+    from vllm_ascend.attention.kimi_c8_static import pa_nz_cache_view
+    from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
+
+    target_page, draft_page = 1664 * 576, 128 * 2 * 64 * 2 * 2
+    specs = _make_kimi_k3_dspark_kv_cache_specs(
+        block_size=1664, page_size=target_page, target_layer_count=1, draft_layer_count=1, mamba_layer_count=1
+    )
+    target_name, draft_name, state_name = specs
+    target = replace(specs[target_name], dtype=torch.float8_e4m3fn, static_fp8_pa_nz=True)
+    draft = AscendGQADraftSlidingWindowSpec(
+        block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048
+    )
+    groups = kv_cache_utils_patch._kimi_c8_mixed_page_groups(
+        {target_name: target, draft_name: draft, state_name: specs[state_name]}
+    )
+    assert groups is not None
+    config = _make_vllm_config(enable_prefix_caching=True, dcp=8, block_size=1664)
+    config.cache_config.num_gpu_blocks_override = None
+    config.cache_config.prefix_cache_retention_interval = None
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+
+    pool_bytes = vllm_kv_cache_utils._pool_bytes_per_block(groups)
+    plan = vllm_kv_cache_utils.get_kv_cache_config_from_groups(config, groups, 3 * pool_bytes)
+    assert pool_bytes == target_page + draft_page
+    assert plan.num_blocks == 3
+    target_tensor, state_tensor, draft_tensor = plan.kv_cache_tensors
+    assert target_tensor.offset == state_tensor.offset == 0
+    assert target_tensor.block_stride == state_tensor.block_stride == target_page
+    assert draft_tensor.offset == 3 * target_page
+    assert draft_tensor.block_stride == draft_page
+    assert all(tensor.size == 3 * pool_bytes for tensor in plan.kv_cache_tensors)
+
+    backing = torch.full((target_tensor.size,), 37, dtype=torch.uint8)
+    target_view = pa_nz_cache_view(backing[: draft_tensor.offset], 3, 1664)
+    draft_views = backing[draft_tensor.offset :].view(torch.bfloat16).reshape(3, 2, 2, 128, 64)
+    zeroer = AscendV2KVBlockZeroer(
+        torch.device("cpu"),
+        [
+            AttentionGroup(AscendAttentionBackend, [target_name], target, 0),
+            AttentionGroup(AscendAttentionBackend, [draft_name], draft, 2),
+        ],
+        [128, 128, 128],
+        {
+            target_name: SimpleNamespace(kv_cache=(target_view,)),
+            draft_name: SimpleNamespace(kv_cache=(draft_views[:, 0], draft_views[:, 1])),
+        },
+        3,
+    )
+
+    def cpu_zero(addresses, strides, sizes, block_ids, **_kwargs):
+        for address, stride, size in zip(addresses.tolist(), strides.tolist(), sizes.tolist(), strict=True):
+            for block_id in block_ids.tolist():
+                start = address - backing.data_ptr() + 4 * block_id * stride
+                backing[start : start + 4 * size].zero_()
+
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = cpu_zero
+    monkeypatch.setattr("vllm.v1.worker.utils._zero_kv_blocks_kernel", kernel)
+    zeroer.zero_block_ids([1])
+    for tensor, page in ((target_tensor, target_page), (draft_tensor, draft_page)):
+        pages = backing[tensor.offset : tensor.offset + 3 * page].view(3, page)
+        assert pages[1].eq(0).all()
+        assert pages[[0, 2]].eq(37).all()
 
 
 @pytest.mark.parametrize(
@@ -843,7 +1014,7 @@ def test_deepseek_v4_scheduler_lcm_uses_logical_group_sizes() -> None:
         block_size=128,
     )
 
-    scheduler_block_size, hash_block_size = _ascend_resolve_kv_cache_block_sizes(
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
         kv_cache_config,
         vllm_config,
     )
@@ -857,7 +1028,7 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     planned_tensor = _make_kv_cache_tensor(4096, ["c4_attn", "c128_attn"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
-        model_config=SimpleNamespace(max_model_len=4096),
+        model_config=SimpleNamespace(max_model_len=4096, hf_config=SimpleNamespace(model_type="deepseek_v4")),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         max_in_flight_tokens=1,
     )
@@ -960,10 +1131,14 @@ def test_deepseek_v4_main_rank_replan_preserves_num_blocks() -> None:
         )
     ]
     vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4")),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
-        )
+            # Both supported lanes (#57169) resolve the KV cache layout when
+            # computing the pool bytes per block.
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        ),
     )
 
     ascend_bytes_per_block = kv_cache_utils_patch._ascend_pool_bytes_per_block(kv_cache_groups)

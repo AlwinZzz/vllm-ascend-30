@@ -685,14 +685,7 @@ class AscendConfig:
     def _validate_mla_cache_mode(self, vllm_config: VllmConfig) -> None:
         if self.mla_cache_mode != "C8":
             return
-        model = getattr(vllm_config, "model_config", None)
-        hf = getattr(model, "hf_text_config", None) or getattr(model, "hf_config", None)
-        architectures = getattr(hf, "architectures", None) or getattr(model, "architectures", ())
-        is_kimi = getattr(hf, "model_type", "") in ("kimi_linear", "kimi_k3") or any(
-            name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
-            for name in architectures
-        )
-        if not is_kimi or (getattr(hf, "kv_lora_rank", None), getattr(hf, "qk_rope_head_dim", None)) != (512, 64):
+        if not supports_kimi_static_c8_model(vllm_config.model_config):
             raise ValueError("mla_cache_mode=C8 requires Kimi K3 MLA with kv_lora_rank=512 and qk_rope_head_dim=64")
         if not getattr(vllm_config, "use_v2_model_runner", False):
             raise ValueError("mla_cache_mode=C8 requires RunnerV2; enable use_v2_model_runner")
@@ -1024,7 +1017,16 @@ class AscendConfig:
         (
             self._sparse_li_c8_layer_ids,
             self._sparse_li_c8_layer_names,
-        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("INT8_DYNAMIC", "W8A8_MXFP8"))
+        ) = self._parse_sparse_li_layers_from_quant_config(
+            quant_config,
+            # Some ModelSlim checkpoints describe only the INT8 projection,
+            # not indexer.quant_type. Treat it as C8 only when explicitly
+            # requested; W8A8 projection alone does not imply a C8 cache.
+            ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
+            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            and vllm_config.attention_config.indexer_kv_dtype == "int8"
+            else ("INT8_DYNAMIC", "W8A8_MXFP8"),
+        )
         (
             self._sparse_li_c4_layer_ids,
             self._sparse_li_c4_layer_names,
@@ -1316,6 +1318,7 @@ class AscendConfig:
     def _parse_sparse_li_layers_from_quant_config(
         cls, quant_config: Any, valid_quant_types: tuple[str, ...]
     ) -> tuple[set[int], set[str]]:
+        """Prefer explicit indexer cache types over projection-type fallback."""
         quant_description = getattr(quant_config, "quant_description", None)
         if not isinstance(quant_description, dict):
             return set(), set()
@@ -1330,10 +1333,20 @@ class AscendConfig:
             if not isinstance(key, str):
                 continue
             matched_suffix = next((s for s in QUANT_SUFFIXES if key.endswith(s)), None)
-            if matched_suffix is None or value not in valid_quant_types:
+            if matched_suffix is None:
                 continue
             layer_name = key[: -len(matched_suffix)].rstrip(".")
             if not layer_name:
+                continue
+            # A projection's quantization does not override an explicit
+            # indexer cache rollback, such as quant_type="FLOAT".
+            if (
+                get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+                and matched_suffix == ".indexer.wq_b.weight"
+                and f"{layer_name}.indexer.quant_type" in quant_description
+            ):
+                continue
+            if value not in valid_quant_types:
                 continue
             layer_names.add(layer_name)
             layer_ids.add(extract_layer_index(layer_name))
@@ -2058,6 +2071,16 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
+
+
+def supports_kimi_static_c8_model(model_config) -> bool:
+    hf = getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
+    architectures = getattr(hf, "architectures", None) or getattr(model_config, "architectures", None) or ()
+    is_kimi = getattr(hf, "model_type", "") in ("kimi_linear", "kimi_k3") or any(
+        name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
+        for name in architectures
+    )
+    return is_kimi and (getattr(hf, "kv_lora_rank", None), getattr(hf, "qk_rope_head_dim", None)) == (512, 64)
 
 
 def is_kimi_c8_config(vllm_config) -> bool:

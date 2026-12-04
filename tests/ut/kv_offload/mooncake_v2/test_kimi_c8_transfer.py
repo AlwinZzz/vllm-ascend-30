@@ -53,7 +53,19 @@ def map_blocks(thread, remote_block, block_lists, token_counts):
     """Lists: suffix/full/remote; counts: local prompt/remote prompt/computed."""
     thread._kimi_c8_enabled = True
     return thread._compute_group_block_ids(
-        "r", [[0]], 1, 0, 1536, remote_block, *block_lists, *token_counts, 24, 24, spec(), 0
+        "r",
+        [[0]],
+        1,
+        0,
+        1536,
+        remote_block,
+        *block_lists,
+        *token_counts,
+        24,
+        24,
+        spec(),
+        0,
+        remote_interleave_size=remote_block,
     )
 
 
@@ -234,11 +246,12 @@ def test_registration_reads_impl_scale_and_preserves_physical_stride(monkeypatch
     cache = pa_nz_cache_view(backing, 2, 1536, page_stride_bytes=16 * PAYLOAD)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = Ns(
+        parallel_config=Ns(cp_kv_cache_interleave_size=1536),
         compilation_config=Ns(
             static_forward_context={
                 "mla": Ns(fak_descale_float=torch.tensor([0.5]), impl=Ns(fak_descale_float=torch.tensor([0.25])))
             }
-        )
+        ),
     )
     worker.ascend_config = Ns(kvpp_config=Ns(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
@@ -347,6 +360,8 @@ def test_unequal_pages_transfer_exactly_the_history_before_tail_recompute(length
 @pytest.mark.parametrize("prompt_len", [500, 1664, 1665, 3328, 3329, 13313, 227287])
 def test_c8_sub_tp_dcp_producer_to_dcp8_consumer_maps_exact_prompt_pages(remote_dcp, prompt_len):
     page = 1664
+    fragment = 128
+    fragments_per_page = page // fragment
     local_dcp = 8
     c8_spec = replace(spec(), block_size=page)
     remote_blocks = list(range(100, 100 + (prompt_len + page * remote_dcp - 1) // (page * remote_dcp)))
@@ -374,19 +389,27 @@ def test_c8_sub_tp_dcp_producer_to_dcp8_consumer_maps_exact_prompt_pages(remote_
             remote_block_size_scale=1,
             spec=c8_spec,
             selection_index=d_rank,
+            remote_interleave_size=page,
         )
         for remote_tp_rank, local_kblocks, remote_kblocks in mapped:
             assert len(local_kblocks) == len(remote_kblocks)
-            assert len(local_kblocks) % 13 == 0
-            for idx in range(0, len(local_kblocks), 13):
-                local_page_id = local_kblocks[idx] // 13
-                remote_page_id = remote_kblocks[idx] // 13
-                assert local_kblocks[idx : idx + 13] == list(range(local_page_id * 13, (local_page_id + 1) * 13))
-                assert remote_kblocks[idx : idx + 13] == list(range(remote_page_id * 13, (remote_page_id + 1) * 13))
+            expected_local_ids = []
+            expected_remote_ids = []
+            for idx in range(0, len(local_kblocks), fragments_per_page):
+                local_page_id = local_kblocks[idx] // fragments_per_page
+                remote_page_id = remote_kblocks[idx] // fragments_per_page
                 local_pos = local_blocks.index(local_page_id)
                 global_page = local_pos * local_dcp + d_rank
                 assert global_page not in transferred
                 transferred[global_page] = (remote_tp_rank % remote_dcp, remote_blocks.index(remote_page_id))
+                page_tokens = min(page, prompt_len - global_page * page)
+                count = (page_tokens + fragment - 1) // fragment
+                local_start = local_page_id * fragments_per_page
+                remote_start = remote_page_id * fragments_per_page
+                expected_local_ids.extend(range(local_start, local_start + count))
+                expected_remote_ids.extend(range(remote_start, remote_start + count))
+            assert local_kblocks == expected_local_ids
+            assert remote_kblocks == expected_remote_ids
 
     assert sorted(transferred) == list(range(expected_pages))
     for global_page, (src_dcp_rank, src_block_idx) in transferred.items():

@@ -12,6 +12,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 
+# Legacy consumers ignore unknown msgpack fields and treat every ID as global.
+# A producer using local IDs must verify support before publishing addresses.
+POOL_LOCAL_IDS_V1 = b"pool_local_ids_v1"
+POOL_LAYOUT_MISMATCH = b"Mooncake producer requires a consumer with pool-local block IDs"
+
+# Dtype, physical block dimensions, and within-block strides in elements.
+CacheTensorGeometry = tuple[str, tuple[int, ...], tuple[int, ...]]
+
 
 @dataclass(frozen=True)
 class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
@@ -24,6 +32,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     engine_id: str
     te_rpc_port: int
     block_size: int
+    # Token stripe width used by this worker's CP slot mapping.
+    cp_kv_cache_interleave_size: int
     num_blocks: int
     layer_names: list[str]
     layer_block_sizes: list[int]
@@ -33,14 +43,36 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     block_lens: list[list[int]]
     block_shapes: list[list[tuple[int, ...]]]
     block_size_scales: list[list[int]]
+    # Per layer: 0 for non-indexer caches, 1 for unreplicated indexers,
+    # >1 for replicated indexers. Distinct from kernel blocks per scheduler page.
+    indexer_replication_sizes: list[int]
     local_ip: str = ""
     handshake_port: int = 0
     kimi_c8_contracts: list[tuple[str, float] | None] = field(default_factory=list)
+    kimi_k31_bf16_geometry: list[tuple[CacheTensorGeometry, ...]] = field(default_factory=list)
+    # Empty for the original shared pool. Counts are local to this engine.
+    block_pool_ids: tuple[int, ...] = ()
+    num_blocks_per_group: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.cp_kv_cache_interleave_size <= 0:
+            raise ValueError("Mooncake CP interleave size must be positive.")
+        if self.block_pool_ids or self.num_blocks_per_group:
+            if (
+                len(self.block_pool_ids) != len(self.num_blocks_per_group)
+                or any(g < 0 or g >= len(self.block_pool_ids) for g in self.group_indices)
+                or any(n <= 0 for n in self.num_blocks_per_group)
+            ):
+                raise ValueError("Invalid Mooncake block pool layout")
         num_layers = len(self.layer_names)
+        if len(self.indexer_replication_sizes) != num_layers or any(
+            size < 0 for size in self.indexer_replication_sizes
+        ):
+            raise ValueError("Invalid per-layer indexer replication sizes.")
         if self.kimi_c8_contracts and len(self.kimi_c8_contracts) != num_layers:
             raise ValueError("Mooncake kimi_c8_contracts must contain one contract per layer")
+        if self.kimi_k31_bf16_geometry and len(self.kimi_k31_bf16_geometry) != num_layers:
+            raise ValueError("Mooncake Kimi K3.1 BF16 geometry must contain one entry per layer")
         per_layer_fields: tuple[tuple[str, Sequence[object]], ...] = (
             ("layer_block_sizes", self.layer_block_sizes),
             ("group_indices", self.group_indices),
@@ -99,6 +131,8 @@ class MooncakePPTransferMetadata:
     """Metadata shared by all PCP replicas belonging to one PP rank."""
 
     block_size: int
+    # Token stripe width used by this worker's CP slot mapping.
+    cp_kv_cache_interleave_size: int
     num_blocks: int
     layer_names: list[str]
     layer_block_sizes: list[int]
@@ -108,7 +142,12 @@ class MooncakePPTransferMetadata:
     block_shapes: list[list[tuple[int, ...]]]
     block_size_scales: list[list[int]]
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
+    indexer_replication_sizes: list[int]
     kimi_c8_contracts: list[tuple[str, float] | None] = field(default_factory=list)
+    kimi_k31_bf16_geometry: list[tuple[CacheTensorGeometry, ...]] = field(default_factory=list)
+    # Empty for the original shared pool. Counts are local to this engine.
+    block_pool_ids: tuple[int, ...] = ()
+    num_blocks_per_group: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

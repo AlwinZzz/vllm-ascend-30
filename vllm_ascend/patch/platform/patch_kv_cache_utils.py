@@ -23,7 +23,13 @@ from vllm.v1.kv_cache_interface import (
     get_kv_cache_spec_kind,
 )
 
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable, resolve_dcp_cache_block_sizes
+from vllm_ascend.core.kv_cache_interface import (
+    AscendGQADraftFullAttentionSpec,
+    AscendGQADraftSlidingWindowSpec,
+    get_kv_cache_dcp_size,
+    is_prefix_cacheable,
+    resolve_dcp_cache_block_sizes,
+)
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -39,6 +45,12 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
+from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
+    paired_sfa_cache_config,
+    paired_sfa_cache_groups,
+    paired_sfa_max_memory,
+    paired_sfa_pool_bytes,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -55,7 +67,7 @@ _orig_validate_kv_cache_layout = vllm.v1.core.kv_cache_utils.validate_kv_cache_l
 
 
 def _validate_kv_cache_layout(layout, kv_cache_groups) -> None:
-    """Allow mixed page sizes only for the current Kimi C8 groups."""
+    """Allow native page sizes for Kimi layouts with explicit byte ranges."""
     has_c8 = any(
         getattr(spec, "static_fp8_pa_nz", False)
         for group in kv_cache_groups
@@ -65,7 +77,11 @@ def _validate_kv_cache_layout(layout, kv_cache_groups) -> None:
             else (group.kv_cache_spec,)
         )
     )
-    if has_c8 and layout.is_layer_compact and layout.is_block_compact:
+    has_paired_gqa = _uses_paired_sfa_groups(kv_cache_groups) and any(
+        isinstance(group.kv_cache_spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
+        for group in kv_cache_groups
+    )
+    if (has_c8 or has_paired_gqa) and layout.is_layer_compact and layout.is_block_compact:
         return
     _orig_validate_kv_cache_layout(layout, kv_cache_groups)
 
@@ -117,6 +133,23 @@ def _ascend_resolve_kv_cache_block_sizes(
     cache_config = vllm_config.cache_config
     dcp = vllm_config.parallel_config.decode_context_parallel_size
     groups = kv_cache_config.kv_cache_groups
+    if any(get_kv_cache_dcp_size(group.kv_cache_spec, dcp) != dcp for group in groups):
+        group_spans = [
+            group.kv_cache_spec.block_size
+            * (1 if isinstance(group.kv_cache_spec, MambaSpec) else get_kv_cache_dcp_size(group.kv_cache_spec, dcp))
+            for group in groups
+        ]
+        scheduler_block_size = math.lcm(*group_spans)
+        if not (cache_config.enable_prefix_caching or vllm_config.kv_transfer_config is not None) or any(
+            isinstance(group.kv_cache_spec, MambaSpec) and group.kv_cache_spec.mamba_cache_mode != "align"
+            for group in groups
+        ):
+            return scheduler_block_size, scheduler_block_size
+        hashing_spans = [span for group, span in zip(groups, group_spans) if is_prefix_cacheable(group.kv_cache_spec)]
+        hash_block_size = cache_config.prefix_match_unit or math.gcd(*hashing_spans)
+        if any(span % hash_block_size for span in hashing_spans):
+            raise ValueError(f"Invalid prefix_match_unit={hash_block_size} for KV cache group spans {hashing_spans}.")
+        return scheduler_block_size, hash_block_size
     cacheable_groups = [group for group in groups if is_prefix_cacheable(group.kv_cache_spec)]
     filtered_private_groups = bool(cacheable_groups) and len(cacheable_groups) != len(groups)
     if filtered_private_groups and not is_deepseek_v41_cache(groups):
@@ -144,6 +177,9 @@ def _ascend_resolve_kv_cache_block_sizes(
         block_size = groups[0].kv_cache_spec.block_size if filtered_private_groups else cache_config.block_size
         bs = block_size * dcp
         return bs, bs
+
+    if any(isinstance(g.kv_cache_spec, MambaSpec) for g in groups):
+        return _orig_resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
 
     group_block_sizes = [group.kv_cache_spec.block_size for group in groups]
     if dcp != 1:
@@ -180,7 +216,14 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
     draft_attention_specs = {
         name: spec
         for name, spec in kv_cache_spec.items()
-        if name.startswith(_KIMI_K3_DRAFT_LAYER_PREFIX) and isinstance(spec, FullAttentionSpec)
+        if name.startswith(_KIMI_K3_DRAFT_LAYER_PREFIX)
+        and isinstance(spec, FullAttentionSpec)
+        and not isinstance(spec, AscendGQADraftFullAttentionSpec)
+    }
+    local_draft_specs = {
+        name: spec
+        for name, spec in kv_cache_spec.items()
+        if isinstance(spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
     }
     mamba_specs = {
         name: spec
@@ -188,10 +231,12 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
         if name.startswith(_KIMI_K3_TARGET_LAYER_PREFIX) and isinstance(spec, MambaSpec)
     }
 
-    matched_layer_count = len(target_attention_specs) + len(draft_attention_specs) + len(mamba_specs)
+    matched_layer_count = (
+        len(target_attention_specs) + len(draft_attention_specs) + len(local_draft_specs) + len(mamba_specs)
+    )
     if (
         not target_attention_specs
-        or not draft_attention_specs
+        or not (draft_attention_specs or local_draft_specs)
         or not mamba_specs
         or matched_layer_count != len(kv_cache_spec)
     ):
@@ -203,6 +248,8 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
     # Mixed native page sizes are an opt-in C8 layout. Preserve the base
     # uniform-page signature for every C16/other model.
     has_c8 = any(getattr(spec, "static_fp8_pa_nz", False) for spec in attention_specs)
+    if local_draft_specs and not has_c8:
+        return None
     if len({spec.block_size for spec in attention_specs}) != 1 or (
         not has_c8 and len({spec.page_size_bytes for spec in (*attention_specs, *mamba_specs.values())}) != 1
     ):
@@ -245,6 +292,14 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
         len(target_attention_specs),
         len(draft_attention_specs),
         [len(group.layer_names) for group in groups[1:]],
+    )
+    # GQA draft groups have full token ownership even when target MLA is
+    # DCP-sharded. Preserve the concrete draft spec in the scheduler.
+    draft_layers_by_spec: dict[KVCacheSpec, list[str]] = defaultdict(list)
+    for name, spec in local_draft_specs.items():
+        draft_layers_by_spec[spec].append(name)
+    groups.extend(
+        KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec) for spec, names in draft_layers_by_spec.items()
     )
     return groups
 
@@ -553,6 +608,65 @@ def _is_deepseek_v4_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
     return False
 
 
+def _kimi_c8_gqa_draft_groups(groups: list[KVCacheGroupSpec]) -> list[KVCacheGroupSpec]:
+    draft_groups = [
+        group
+        for group in groups
+        if isinstance(group.kv_cache_spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
+    ]
+    if draft_groups and any(
+        getattr(spec, "static_fp8_pa_nz", False)
+        for group in groups
+        for spec in (
+            group.kv_cache_spec.kv_cache_specs.values()
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+            else (group.kv_cache_spec,)
+        )
+    ):
+        return draft_groups
+    return []
+
+
+def _kimi_c8_gqa_pool_geometry(
+    groups: list[KVCacheGroupSpec], draft_groups: list[KVCacheGroupSpec]
+) -> tuple[list[KVCacheGroupSpec], int, int]:
+    target_groups = [group for group in groups if group not in draft_groups]
+    target_bytes = _orig_pool_bytes_per_block(target_groups)
+    draft_bytes = sum(len(group.layer_names) * group.kv_cache_spec.page_size_bytes for group in draft_groups)
+    return target_groups, target_bytes, target_bytes + draft_bytes
+
+
+def _get_kimi_c8_gqa_cache_config(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroupSpec],
+    draft_groups: list[KVCacheGroupSpec],
+    available_memory: int,
+) -> KVCacheConfig:
+    target_groups, target_bytes, pool_bytes = _kimi_c8_gqa_pool_geometry(groups, draft_groups)
+    config = _orig_get_kv_cache_config_from_groups(
+        vllm_config, target_groups, available_memory // pool_bytes * target_bytes
+    )
+    size = config.num_blocks * pool_bytes
+    offset = config.num_blocks * target_bytes
+    tensors = [replace(tensor, size=size) for tensor in config.kv_cache_tensors]
+    # The groups share block IDs, but a native GQA page and a C8 MLA page
+    # map the same ID to different byte offsets. Give GQA its own region.
+    for group in draft_groups:
+        page_bytes = group.kv_cache_spec.page_size_bytes
+        layer_stride = config.num_blocks * page_bytes
+        tensors.append(
+            KVCacheTensor(
+                size=size,
+                layers=group.layer_names,
+                layer_stride=layer_stride,
+                block_stride=page_bytes,
+                offset=offset,
+            )
+        )
+        offset += len(group.layer_names) * layer_stride
+    return replace(config, kv_cache_groups=groups, kv_cache_tensors=tensors)
+
+
 def _ascend_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
     """Use the same DSV4 divisor as Ascend's shared-tuple planner.
 
@@ -562,6 +676,10 @@ def _ascend_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int
     layout, so using the upstream value changes ``num_blocks`` during the
     re-plan and leaves ranks inconsistent.
     """
+    if _uses_paired_sfa_groups(kv_cache_groups):
+        return paired_sfa_pool_bytes(kv_cache_groups)
+    if draft_groups := _kimi_c8_gqa_draft_groups(kv_cache_groups):
+        return _kimi_c8_gqa_pool_geometry(kv_cache_groups, draft_groups)[2]
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         return tq_cache.pool_bytes_per_block(kv_cache_groups)
     if is_deepseek_v41_cache(kv_cache_groups):
@@ -579,7 +697,9 @@ def _ascend_max_memory_usage_bytes_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int:
-    """Keep the pre-#51718 DSV4 admission formula for its shared tuples."""
+    """Account for the actual backing allocations in hybrid models."""
+    if getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
+        return paired_sfa_max_memory(vllm_config, kv_cache_groups)
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         return tq_cache.max_memory_usage(vllm_config, kv_cache_groups)
     if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
@@ -625,6 +745,8 @@ def _get_glm5_next_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
+    if getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
+        return paired_sfa_cache_groups(vllm_config, kv_cache_spec)
     if any(is_glm5_next_cache_spec(spec) for spec in kv_cache_spec.values()):
         return get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
     kimi_groups = _kimi_c8_mixed_page_groups(kv_cache_spec)
@@ -637,6 +759,8 @@ def _ascend_get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
     available_memory: int,
+    *,
+    num_blocks_per_group: tuple[int, ...] | None = None,
 ) -> KVCacheConfig:
     """Restore Ascend's DSV4 shared-tuple planner removed by vLLM #51718.
 
@@ -648,7 +772,13 @@ def _ascend_get_kv_cache_config_from_groups(
     ``copy.deepcopy`` in ``generate_scheduler_kv_cache_config`` and is
     dropped by worker pickle IPC, which never reads it.
     """
-    if is_deepseek_v41_cache(kv_cache_groups):
+    if getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
+        kv_cache_config = paired_sfa_cache_config(
+            vllm_config, kv_cache_groups, available_memory, num_blocks_per_group=num_blocks_per_group
+        )
+    elif draft_groups := _kimi_c8_gqa_draft_groups(kv_cache_groups):
+        kv_cache_config = _get_kimi_c8_gqa_cache_config(vllm_config, kv_cache_groups, draft_groups, available_memory)
+    elif is_deepseek_v41_cache(kv_cache_groups):
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
@@ -686,9 +816,7 @@ def _ascend_get_kv_cache_config_from_groups(
             )
             # Keep mixed target/draft groups in the ordinary target lookup.
             # Empty PP-local layer names still carry the global group spec.
-            if specs and all(
-                isinstance(spec, MLAAttentionSpec) and spec.non_causal_multi_token_decode for spec in specs
-            ):
+            if specs and all(getattr(spec, "is_draft", False) for spec in specs):
                 draft_only_group_ids.append(group_id)
         kv_cache_config.dspark_draft_only_group_ids = tuple(draft_only_group_ids)
     return kv_cache_config
@@ -711,3 +839,64 @@ vllm.v1.core.kv_cache_utils.validate_kv_cache_layout = _validate_kv_cache_layout
 import vllm.v1.engine.core  # noqa: E402
 
 vllm.v1.engine.core.resolve_kv_cache_block_sizes = _ascend_resolve_kv_cache_block_sizes
+_orig_update_engine_kv_cache_capacity = vllm.v1.engine.core.update_kv_cache_capacity
+
+
+def _update_engine_kv_cache_capacity(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
+    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    groups = kv_cache_config.kv_cache_groups
+    pool_ids = getattr(kv_cache_config, "block_pool_ids", None)
+    if pool_ids is not None:
+        logger.info(
+            "K3.1 KV pool capacities including one reserved null block each: target=%d, draft=%d",
+            kv_cache_config.num_blocks,
+            kv_cache_config.num_blocks_for_group(pool_ids.index(1)),
+        )
+    if any(get_kv_cache_dcp_size(group.kv_cache_spec, dcp) != dcp for group in groups):
+        # EngineCore picks the smallest physical block across all groups.
+        # Its subsequent interleave validation must use the sharded target
+        # block, not a smaller local draft page.
+        vllm_config.cache_config.block_size = min(
+            group.kv_cache_spec.block_size
+            for group in groups
+            if get_kv_cache_spec_kind(group.kv_cache_spec)
+            in (KVCacheSpecKind.FULL_ATTENTION, KVCacheSpecKind.MLA_ATTENTION)
+            and get_kv_cache_dcp_size(group.kv_cache_spec, dcp) == dcp
+        )
+    _orig_update_engine_kv_cache_capacity(vllm_config, kv_cache_config)
+
+
+vllm.v1.engine.core.update_kv_cache_capacity = _update_engine_kv_cache_capacity
+
+
+def _uses_paired_sfa_groups(groups: list[KVCacheGroupSpec]) -> bool:
+    return any(
+        getattr(spec, "is_paired_sfa", False)
+        for group in groups
+        for spec in (
+            group.kv_cache_spec.kv_cache_specs.values()
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+            else (group.kv_cache_spec,)
+        )
+    )
+
+
+_orig_project_kv_cache_groups_to_worker = vllm.v1.core.kv_cache_utils._project_kv_cache_groups_to_worker
+
+
+def _project_kv_cache_groups_to_worker(global_groups, worker_spec):
+    if not _uses_paired_sfa_groups(global_groups):
+        return _orig_project_kv_cache_groups_to_worker(global_groups, worker_spec)
+    # Paired planning needs global target geometry even on draft-only PP ranks.
+    # Only local layer names participate in allocation and pool accounting.
+    return [
+        replace(
+            group,
+            layer_names=[name for name in group.layer_names if name in worker_spec],
+            is_eagle_group=group.is_eagle_group and any(name in worker_spec for name in group.layer_names),
+        )
+        for group in global_groups
+    ]
+
+
+vllm.v1.core.kv_cache_utils._project_kv_cache_groups_to_worker = _project_kv_cache_groups_to_worker

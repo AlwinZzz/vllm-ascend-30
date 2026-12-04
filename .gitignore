@@ -238,3 +238,6 @@ csrc/third_party/
 
 # local build cache
 .vllm_ascend/
+
+/outputs/online_pd_benchmark/
+/outputs/online_pd_benchmark_store/

@@ -297,6 +297,20 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
                 self.assertEqual(coord.find_reachable_hit_tokens(hashes, 1024, query), 768)
 
+    def test_dcp_mamba_store_mask_keeps_only_common_boundaries(self):
+        state = MambaSpec(block_size=256, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        coord = AscendStoreCoordinator(
+            [KVCacheGroupSpec(["attention"], _full_spec(512)), KVCacheGroupSpec(["state"], state)],
+            scheduler_block_size=512,
+            hash_block_size=256,
+            group_block_sizes=[512, 256],
+            group_cache_families=["default", "default"],
+            retention_interval=None,
+        )
+
+        self.assertEqual(coord.store_mask(1024)[1], [False, True, False, True])
+        self.assertEqual(coord.lookup_mask(1024)[1], [False, True, False, True])
+
     def test_legacy_reachable_mask_ignores_new_boundary_argument(self):
         class LegacyManager:
             @staticmethod
@@ -479,6 +493,24 @@ class TestFindReachableHitTokens(unittest.TestCase):
 
         self.assertEqual(hit, 0)
         derive.assert_not_called()
+
+    def test_store_mask_include_live_checkpoint_preserves_intermediate_align_tail(self):
+        mamba = MambaSpec(block_size=32, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        coord = AscendStoreCoordinator(
+            [KVCacheGroupSpec(["attn.0"], _full_spec(32)), KVCacheGroupSpec(["mamba.0"], mamba)],
+            scheduler_block_size=32,
+            hash_block_size=32,
+            group_block_sizes=[32, 32],
+            group_cache_families=["default", "default"],
+            retention_interval=128,
+        )
+        # Intermediate 64-token chunk of a 100-token prompt: default leaves aligned tail False,
+        # include_live_checkpoint=True enables the final reachable aligned checkpoint only.
+        self.assertEqual(coord.store_mask(64, 100), ([True, True], [False, False]))
+        self.assertEqual(
+            coord.store_mask(64, 100, include_live_checkpoint=True),
+            ([True, True], [False, True]),
+        )
 
 
 if __name__ == "__main__":
